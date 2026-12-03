@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { once } from "node:events";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
@@ -18,6 +18,7 @@ import { DashboardConfigStore } from "../backend/dashboard/config.ts";
 import { DockgeServer } from "../backend/dockge-server.ts";
 import { verifyLoginTotp } from "../backend/login-totp.ts";
 import { declaredPorts, MobileStackReader, parseInspectedContainers } from "../backend/mobile-stacks.ts";
+import { NotificationChannel } from "../backend/notifications/channel.ts";
 import { NotificationsStore } from "../backend/notifications/store.ts";
 import { generatePasswordHash } from "../backend/password-hash.ts";
 import { Settings } from "../backend/settings.ts";
@@ -95,6 +96,91 @@ test("notification writes serialize, survive reopen, retain 200 and preserve cor
     await writeFile(file, "{broken");
     await assert.rejects(reopened.push({ title: "fail", body: "", sourceId: "system", level: "info" }));
     assert.equal(await readFile(file, "utf8"), "{broken");
+});
+
+test("ntfy registration uses runtime ports, scoped tokens and a witnessed callback", async (t) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "dockge-channel-test-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const snapshot = { ...process.env };
+    for (const key of ["DOCKGE_NOTIFY_TOKEN", "DOCKGE_NTFY_ADMIN_USER", "DOCKGE_NTFY_ADMIN_PASS",
+        "DOCKGE_NTFY_INTERNAL_URL", "DOCKGE_NTFY_CALLBACK_URL", "DOCKGE_NTFY_PUBLISH_URL"]) delete process.env[key];
+    t.after(() => {
+        for (const key of Object.keys(snapshot)) process.env[key] = snapshot[key];
+    });
+    await mkdir(path.join(dir, "ntfy-stack"));
+    await writeFile(path.join(dir, "ntfy-stack", ".admin-password"), "fixture-admin\n");
+    const own = {
+        Name: "/dockge",
+        Config: { Hostname: hostname(), Labels: { "com.docker.compose.service": "dockge" } },
+        State: { Status: "running" },
+        NetworkSettings: { Networks: { local: { IPAddress: "172.21.0.5" } } },
+    };
+    const ntfy = {
+        Name: "/ntfy",
+        Config: { Labels: { "com.docker.compose.service": "ntfy", "com.docker.compose.project": "ntfy-stack" } },
+        State: { Status: "running" },
+        NetworkSettings: { Networks: { local: { IPAddress: "172.21.0.6" } },
+            Ports: { "80/tcp": [{ HostIp: "0.0.0.0", HostPort: "17890" }] } },
+    };
+    const docker = async ([command]) => command === "ps"
+        ? "abcdef123456\n123456abcdef\n" : JSON.stringify([own, ntfy]);
+    const users = new Map();
+    const issued = new Map();
+    const acl = new Map();
+    let forward;
+    let issuedCount = 0;
+    const store = new NotificationsStore(dir);
+    const request = async (url, options) => {
+        assert.equal(url.origin, "http://172.21.0.6");
+        const body = options.body && JSON.parse(options.body);
+        if (url.pathname === "/") {
+            assert.equal(options.headers.Authorization, "Bearer fixture-token-3");
+            assert.equal(body.topic, "dockdesk");
+            assert.equal(body.title, "DockDesk 通知通道已就绪");
+            assert.equal(await channel.accepts(forward.forwardToken), true);
+            await store.push({ sourceId: body.topic, title: body.title, body: body.message, level: "info" });
+            return Response.json({ id: "live-id" });
+        }
+        assert.equal(options.headers.Authorization, "Basic " + Buffer.from("admin:fixture-admin").toString("base64"));
+        if (url.pathname === "/v1/dockge/config") {
+            assert.deepEqual(body.forwardTopics, []);
+            assert.equal(body.forwardUrl, "http://172.21.0.5:5001/api/notifications/push");
+            forward = body;
+        } else if (url.pathname === "/v1/users" && options.method === "GET") {
+            return Response.json([...users.values()]);
+        } else if (url.pathname === "/v1/users" && options.method === "POST") {
+            users.set(body.username, { username: body.username, role: "user" });
+        } else if (url.pathname === "/v1/users/access") {
+            acl.set(body.username + ":" + body.topic, body.permission);
+        } else if (url.pathname === "/v1/users/tokens" && options.method === "GET") {
+            return Response.json(issued.get(url.searchParams.get("username")) ?? []);
+        } else if (url.pathname === "/v1/users/tokens" && options.method === "POST") {
+            const token = { token: "fixture-token-" + ++issuedCount, label: body.label, expires: body.expires };
+            issued.set(body.username, [token]);
+            return Response.json(token);
+        } else {
+            assert.fail("Unexpected ntfy request " + url);
+        }
+        return Response.json({ success: true });
+    };
+    const config = { dataDir: dir, stacksDir: dir, port: 5001 };
+    const channel = new NotificationChannel(config, docker, request);
+    const [first, concurrent] = await Promise.all([channel.register("nas.local"), channel.register("nas.local")]);
+    assert.deepEqual(first, concurrent);
+    assert.equal(first.ntfyUrl, "http://nas.local:17890");
+    assert.equal(first.wsUrl, "ws://nas.local:17890/dockdesk,mediary-scout,system/ws");
+    assert.equal(first.token, "fixture-token-1");
+    assert.equal(first.publishToken, "fixture-token-2");
+    assert.equal(first.forwardConfigured, true);
+    assert.equal(await channel.accepts("other"), false);
+    for (const file of ["notify-token", "ntfy-client-token.json"]) {
+        assert.equal((await stat(path.join(dir, file))).mode & 0o777, 0o600);
+    }
+    const opened = new NotificationChannel(config, docker, request);
+    assert.deepEqual(await opened.register("nas.local"), first);
+    assert.equal(issuedCount, 3);
+    assert.equal(acl.size, 8);
+    assert.deepEqual(await opened.test(store), { ok: true, published: true, historyStored: true, messageId: "live-id" });
 });
 
 test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeout: 60000 }, async (t) => {
@@ -206,6 +292,7 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
             ["/auth/me", "GET"], ["/stacks", "GET"], ["/system/stats", "GET"], ["/dashboard", "GET"],
             ["/notifications", "GET"], ["/notifications/read", "POST"],
             ["/notifications/push", "POST"], ["/notifications/unknown", "DELETE"],
+            ["/notifications/channel/register", "POST"], ["/notifications/channel/test", "POST"],
         ]) {
             const blocked = await request(route, { method });
             assert.equal(blocked.status, 401, route);
