@@ -1,4 +1,3 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import express, { type ErrorRequestHandler, type Express, type NextFunction, type Request, type RequestHandler, type Response, type Router as ExpressRouter } from "express";
 import jwt from "jsonwebtoken";
 import { R } from "redbean-node";
@@ -8,6 +7,7 @@ import { consumeLoginTotp } from "../login-totp";
 import { log } from "../log";
 import { isLocalAddress, MobileStackReader } from "../mobile-stacks";
 import { User } from "../models/user";
+import { ChannelError, NotificationChannel } from "../notifications/channel";
 import { NotificationsStore, type Notice, type NoticeInput } from "../notifications/store";
 import { shake256, SHAKE256_LENGTH, verifyPassword } from "../password-hash";
 import { loginRateLimiter } from "../rate-limiter";
@@ -41,26 +41,17 @@ function bearer(req: Request) {
     return /^Bearer ([^\s]+)$/i.exec(req.get("Authorization") ?? "")?.[1];
 }
 
-function matchesNotifyToken(token?: string) {
-    const secret = process.env.DOCKGE_NOTIFY_TOKEN;
-    if (!secret || !token) {
-        return false;
-    }
-    const digest = (value: string) => createHash("sha256").update(value).digest();
-    return timingSafeEqual(digest(token), digest(secret));
-}
-
 async function activeUser(username: string): Promise<User | null> {
     return await R.findOne("user", " username = ? AND active = 1 ", [ username ]) as User | null;
 }
 
-function authorize(server: DockgeServer, allowNotifyToken = false): RequestHandler {
+function authorize(server: DockgeServer, channel?: NotificationChannel, requireJwt = false): RequestHandler {
     return asyncRoute(async (req, res, next) => {
-        if (await Settings.get("disableAuth")) {
+        if (!requireJwt && await Settings.get("disableAuth")) {
             return next();
         }
         const token = bearer(req);
-        if (allowNotifyToken && matchesNotifyToken(token)) {
+        if (channel && await channel.accepts(token)) {
             return next();
         }
         if (!token || !server.jwtSecret) {
@@ -113,7 +104,7 @@ function noticeInput(body: Request["body"]): NoticeInput {
         title,
         body: rawBody,
         level: text(body.level, 32) ?? "info",
-        targetModuleId: text(body.targetModuleId, 100),
+        targetModuleId: text(body.targetModuleId ?? undefined, 100),
     };
 }
 
@@ -129,6 +120,9 @@ function mobileNotice(item: Notice) {
 const onError: ErrorRequestHandler = (error, req, res, next) => {
     if (res.headersSent) {
         return next(error);
+    }
+    if (error instanceof ChannelError) {
+        return fail(res, error.status, error.message);
     }
     if (error instanceof BadRequest) {
         return fail(res, 400, error.message);
@@ -152,6 +146,8 @@ export class MobileApiRouter extends Router {
         const dashboard = new DashboardConfigStore(server.config.dataDir);
         const notifications = new NotificationsStore(server.config.dataDir);
         const stacks = new MobileStackReader();
+        const channel = new NotificationChannel(server.config);
+        const protectChannel = authorize(server, undefined, true);
 
         router.use("/api", api);
         api.use((req, res, next) => {
@@ -259,7 +255,16 @@ export class MobileApiRouter extends Router {
             });
         }));
 
-        api.post("/notifications/push", authorize(server, true), parseJson, asyncRoute(async (req, res) => {
+        api.post("/notifications/channel/register", protectChannel, asyncRoute(async (req, res) => {
+            res.setHeader("Cache-Control", "no-store");
+            res.json(await channel.register(req.hostname));
+        }));
+
+        api.post("/notifications/channel/test", protectChannel, asyncRoute(async (_req, res) => {
+            res.json(await channel.test(notifications));
+        }));
+
+        api.post("/notifications/push", authorize(server, channel), parseJson, asyncRoute(async (req, res) => {
             const item = await notifications.push(noticeInput(req.body));
             res.status(201).json({
                 ok: true,
