@@ -1,3 +1,4 @@
+import { get as httpGet } from "node:http";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
@@ -53,10 +54,10 @@ test("Compose lines, JSON arrays, explicit publishes and port ranges", () => {
     assert.deepEqual(declaredPorts({ services: { web: { ports: [
         "[::1]:8080:80", "8081-8082:81-82", "80", "0:80", { published: 9000, target: 53, protocol: "udp" },
     ] } } }, "nas.test"), [
-        { hostPort: 8080, containerPort: 80, protocol: "tcp" },
-        { hostPort: 8081, containerPort: 81, protocol: "tcp" },
-        { hostPort: 8082, containerPort: 82, protocol: "tcp" },
-        { hostPort: 9000, containerPort: 53, protocol: "udp" },
+        { service: "web", hostPort: 8080, containerPort: 80, protocol: "tcp" },
+        { service: "web", hostPort: 8081, containerPort: 81, protocol: "tcp" },
+        { service: "web", hostPort: 8082, containerPort: 82, protocol: "tcp" },
+        { service: "web", hostPort: 9000, containerPort: 53, protocol: "udp" },
     ]);
 });
 
@@ -247,23 +248,47 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
         assert.equal(running.runningContainers, 1);
         assert.equal(running.isManagedByDockge, true);
         assert.deepEqual(running.ports, [
-            { hostPort: 18082, containerPort: 80, protocol: "tcp" },
-            { hostPort: 18083, containerPort: 53, protocol: "udp" },
+            { service: "web", hostPort: 18080, containerPort: 3000, protocol: "tcp", url: "http://nas.example:18080" },
+            { service: "web", hostPort: 18083, containerPort: 53, protocol: "udp", url: null },
         ]);
         assert.deepEqual(running.urls, ["https://nas.example/web"]);
         assert.deepEqual(running.services.web, [{ name: "dashboard-demo-web-1", status: "healthy" }]);
         assert.equal(byName.get("stopped").runningContainers, 0);
         assert.deepEqual(byName.get("stopped").ports, [
-            { hostPort: 18100, containerPort: 8080, protocol: "tcp" },
-            { hostPort: 1053, containerPort: 53, protocol: "udp" },
+            { service: "web", hostPort: 18100, containerPort: 8080, protocol: "tcp", url: "http://nas.example:18100" },
+            { service: "web", hostPort: 1053, containerPort: 53, protocol: "udp", url: null },
         ]);
         assert.equal(byName.get("external").isManagedByDockge, false);
         assert.equal(byName.get("external").runningContainers, 1);
-        assert.deepEqual(byName.get("external").ports, [{ hostPort: 18443, containerPort: 80, protocol: "tcp" }]);
+        assert.deepEqual(byName.get("external").ports, [{ service: "web", hostPort: 18443, containerPort: 80, protocol: "tcp", url: "http://nas.example:18443" }]);
         assert.equal(byName.get("external-stopped").runningContainers, 0);
-        assert.deepEqual(byName.get("external-stopped").ports, [{ hostPort: 18500, containerPort: 80, protocol: "tcp" }]);
+        assert.deepEqual(byName.get("external-stopped").ports, [{ service: "web", hostPort: 18500, containerPort: 80, protocol: "tcp", url: "http://nas.example:18500" }]);
         assert.deepEqual((await request("/dashboard", { token })).json, await store.load());
         assert.equal((await request("/auth/me", { token })).json.primaryHostname, "nas.example");
+        config.stackLinkOverrides[overrideKey] = { hidden: false };
+        await store.save(config);
+        for (const hostname of [ "", "localhost", "127.0.0.1", "0.0.0.0" ]) {
+            await Settings.set("primaryHostname", hostname);
+            const res = await new Promise((resolve, reject) => {
+                httpGet(base + "/api/stacks", {
+                    headers: { Host: "192.168.1.10:5001", Authorization: "Bearer " + token },
+                }, async (response) => {
+                    try {
+                        assert.equal(response.statusCode, 200);
+                        response.setEncoding("utf8");
+                        let body = "";
+                        for await (const chunk of response) body += chunk;
+                        resolve(JSON.parse(body));
+                    } catch (error) {
+                        reject(error);
+                    }
+                }).on("error", reject);
+            });
+            const stack = res.stacks.find((stack) => stack.name === "dashboard-demo");
+            assert.equal(res.primaryHostname, "192.168.1.10");
+            assert.equal(stack.ports[0].url, "http://192.168.1.10:18080");
+            assert.ok(stack.urls.some((url) => new URL(url).origin === "http://192.168.1.10:18080"));
+        }
         const commands = (await readFile(dockerLog, "utf8")).trim().split("\n").map(JSON.parse);
         assert.ok(commands.some((args) => args.includes("ps") && args.includes("--all") && args.includes("--format")));
         assert.ok(commands.every((args) => !args.includes("logs")));

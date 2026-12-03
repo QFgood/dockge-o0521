@@ -248,10 +248,22 @@ existing **Disable Auth** setting also applies to the mobile API.
 | `POST /api/notifications/push` | Publish a notification with `title` and `body` |
 | `DELETE /api/notifications/:id` | Remove one notification |
 
-Stack synchronization reads runtime port assignments from Docker. A stopped Stack can report declared ports from its first Compose file after
-environment substitution when the file is accessible to Dockge. Stack URLs respect Dashboard visibility and ordering. A manual
-link can be included in a Stack response when it has an explicit `stackName`
-association to a local Stack.
+Stack synchronization checks Compose and uses Docker Engine's published
+ports for live containers. Each `stacks[].ports[]` entry includes the Compose
+`service`, numeric `hostPort` and `containerPort`, `protocol`, and a TCP
+web `url` when a usable hostname is available. For example,
+`18080:3000` can return:
+
+```json
+{"service":"web","hostPort":18080,"containerPort":3000,"protocol":"tcp","url":"http://192.168.1.10:18080"}
+```
+
+The API uses the request hostname when Dockge's primary hostname is blank
+or local, and rewrites local hosts in Stack links to the same accessible host.
+A stopped Stack can report declared ports from its first accessible Compose
+file after environment substitution. Stack links respect Dashboard visibility
+and ordering, and include manual links explicitly associated with a local
+`stackName`.
 
 Webhook publishers can use the value of `DOCKGE_NOTIFY_TOKEN` as a Bearer
 token for `POST /api/notifications/push`. Optional publisher fields are
