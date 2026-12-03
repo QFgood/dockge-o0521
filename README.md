@@ -248,7 +248,7 @@ existing **Disable Auth** setting also applies to the mobile API.
 | `POST /api/notifications/push` | Publish a notification with `title` and `body` |
 | `DELETE /api/notifications/:id` | Remove one notification |
 
-Stack synchronization checks Compose and uses Docker Engine's published
+Stack synchronization queries running containers by Compose project label and uses Docker Engine's published
 ports for live containers. Each `stacks[].ports[]` entry includes the Compose
 `service`, numeric `hostPort` and `containerPort`, `protocol`, and a TCP
 web `url` when a usable hostname is available. For example,

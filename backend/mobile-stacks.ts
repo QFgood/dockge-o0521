@@ -13,7 +13,7 @@ import { Stack } from "./stack";
 type DashboardConfig = Awaited<ReturnType<DashboardConfigStore["load"]>>["config"];
 type ScanDocker = typeof runDocker;
 type Port = { service: string; hostPort: number; containerPort: number; protocol: string };
-type Container = { Service: string; Name: string; State: string; Health?: string; Publishers?: unknown };
+type Container = { service: string; name: string; state: string; health: string; ports: Port[] };
 
 const execute = promisify(execFile);
 
@@ -50,28 +50,32 @@ function asPort(service: string, host: unknown, target: unknown, transport: unkn
         : [];
 }
 
-export function parseComposeContainers(stdout: string): Container[] {
-    let rows: unknown[];
-    try {
-        const parsed: unknown = JSON.parse(stdout);
-        rows = Array.isArray(parsed) ? parsed : [ parsed ];
-    } catch {
-        // Older Compose versions produce newline-delimited objects.
-        rows = [];
-        for (const line of stdout.split("\n")) {
-            if (!line.trim()) {
-                continue;
-            }
-            try {
-                rows.push(JSON.parse(line));
-            } catch {
-                // Non-JSON output is not a container record.
-            }
-        }
+export function parseInspectedContainers(stdout: string): Container[] {
+    const rows: unknown = JSON.parse(stdout);
+    if (!Array.isArray(rows)) {
+        throw new Error("Expected a Docker inspect result array");
     }
-    return rows.filter((row): row is Container => {
-        const item = object(row);
-        return typeof item.Service === "string" && typeof item.State === "string" && typeof item.Name === "string";
+    return rows.flatMap((raw) => {
+        const item = object(raw);
+        const service = object(object(item.Config).Labels)["com.docker.compose.service"];
+        if (typeof service !== "string" || !service || typeof item.Name !== "string") {
+            return [];
+        }
+        const state = object(item.State);
+        const ports = object(object(item.NetworkSettings).Ports);
+        return [{
+            service,
+            name: item.Name.replace(/^\//, ""),
+            state: String(state.Status ?? ""),
+            health: String(object(state.Health).Status ?? ""),
+            ports: Object.entries(ports).flatMap(([ key, bindings ]) => {
+                const [ target, protocol ] = key.split("/");
+                if (!Array.isArray(bindings) || !protocol) {
+                    return [];
+                }
+                return bindings.flatMap((binding) => asPort(service, object(binding).HostPort, target, protocol));
+            }),
+        }];
     });
 }
 
@@ -228,32 +232,26 @@ export class MobileStackReader {
     private async describe(stack: Stack, hostname: string, dashboard: DashboardConfig) {
         const managed = stack.isManagedByDockge;
         const files = managed ? [] : stack.composeConfigFiles.filter((file) => path.isAbsolute(file));
-        const containers = await this.containers(stack, managed, files);
+        const containers = await this.containers(stack.name);
         const composeText = managed ? stack.composeYAML :
             files[0] ? await readFile(files[0], "utf8").catch(() => "") : "";
-        const running = containers.filter((container) => container.State === "running");
+        const running = containers?.filter((container) => container.state === "running") ?? [];
         const services = new Map<string, { name: string; status: string }[]>();
-        for (const item of containers) {
-            const entries = services.get(item.Service) ?? [];
+        for (const item of running) {
+            const entries = services.get(item.service) ?? [];
             entries.push({
-                name: item.Name,
-                status: item.Health || item.State,
+                name: item.name,
+                status: item.health || item.state,
             });
-            services.set(item.Service, entries);
+            services.set(item.service, entries);
         }
 
         let ports: Port[];
         if (running.length > 0) {
-            ports = running.flatMap((container) => {
-                const publishers = container.Publishers;
-                return Array.isArray(publishers) ? publishers.flatMap((raw) => {
-                    const item = object(raw);
-                    return asPort(container.Service, item.PublishedPort, item.TargetPort, item.Protocol);
-                }) : [];
-            });
+            ports = running.flatMap((container) => container.ports);
         } else {
             ports = [];
-            if (composeText && (containers.length > 0 || stack.status !== RUNNING)) {
+            if (composeText && containers?.length === 0 && stack.status !== RUNNING) {
                 const globalEnv = managed ? await readFile(path.join(stack.path, "../global.env"), "utf8").catch(() => "") : "";
                 const localEnv = managed ? stack.composeENV :
                     await readFile(path.join(path.dirname(files[0]), ".env"), "utf8").catch(() => "");
@@ -270,70 +268,41 @@ export class MobileStackReader {
         }
         const uniquePorts = new Map<string, Port>();
         for (const port of ports) {
-            const key = `${port.service}:${port.hostPort}:${port.containerPort}`;
-            if (!uniquePorts.has(key) || port.protocol === "tcp") {
-                uniquePorts.set(key, port);
-            }
+            const key = `${port.service}:${port.hostPort}:${port.containerPort}/${port.protocol}`;
+            uniquePorts.set(key, port);
+        }
+        const published = [ ...uniquePorts.values() ].map((port) => ({
+            ...port,
+            url: port.protocol === "tcp" && hostname && !isLocalAddress(hostname)
+                ? `http://${accessHostname(hostname)}:${port.hostPort}` : null,
+        }));
+        const compose = parseYaml(composeText);
+        const urls = stackUrls(stack.name, compose, dashboard, hostname);
+        if (running.length && !urls.length && !Array.isArray(object(object(compose)["x-dockge"]).urls)) {
+            urls.push(...new Set(published.flatMap((port) => port.url ? [ port.url ] : [])));
         }
         return {
             name: stack.name,
-            status: stack.status,
+            status: running.length ? RUNNING : stack.status,
             isManagedByDockge: managed,
             runningContainers: running.length,
-            urls: stackUrls(stack.name, parseYaml(composeText), dashboard, hostname),
-            ports: [ ...uniquePorts.values() ].map((port) => ({
-                ...port,
-                url: port.protocol === "tcp" && hostname && !isLocalAddress(hostname)
-                    ? `http://${accessHostname(hostname)}:${port.hostPort}` : null,
-            })),
+            urls,
+            ports: published,
             services: Object.fromEntries(services),
         };
     }
 
-    private async containers(stack: Stack, managed: boolean, files: string[]): Promise<Container[]> {
-        let compose: Container[] = [];
-        try {
-            if (managed || files.length > 0) {
-                const command = [ "ps", "--all", "--format", "json" ];
-                const args = managed ? stack.getComposeOptions(command[0], ...command.slice(1)) :
-                    [ "compose", "--project-name", stack.name, ...files.flatMap((file) => [ "-f", file ]), ...command ];
-                compose = parseComposeContainers(await this.docker(args, managed ? stack.path : path.dirname(files[0])));
-            }
-        } catch {
-            // Engine inspection also works when the Compose files are unavailable.
-        }
-
+    private async containers(project: string): Promise<Container[] | undefined> {
         try {
             const ids = (await this.docker([
-                "ps", "--all", "--quiet", "--filter", `label=com.docker.compose.project=${stack.name}`,
+                "ps", "-q", "--filter", `label=com.docker.compose.project=${project}`,
             ])).split(/\s+/).filter((id) => /^[a-f0-9]{12,64}$/.test(id));
-            if (!ids.length) {
-                return compose;
-            }
-            const result: unknown = JSON.parse(await this.docker([ "inspect", "--type", "container", ...ids ]));
-            if (!Array.isArray(result)) {
-                return compose;
-            }
-            return result.map((raw): Container => {
-                const item = object(raw);
-                const labels = object(object(item.Config).Labels);
-                const state = object(item.State);
-                const ports = object(object(item.NetworkSettings).Ports);
-                return {
-                    Service: String(labels["com.docker.compose.service"] ?? ""),
-                    Name: String(item.Name ?? "").replace(/^\//, ""),
-                    State: String(state.Status ?? ""),
-                    Health: String(object(state.Health).Status ?? ""),
-                    Publishers: Object.entries(ports).flatMap(([ target, bindings ]) =>
-                        Array.isArray(bindings) ? bindings.map((binding) => ({
-                            PublishedPort: object(binding).HostPort,
-                            TargetPort: target.split("/")[0],
-                            Protocol: target.split("/")[1],
-                        })) : []),
-                };
-            });
+            return ids.length
+                ? parseInspectedContainers(await this.docker([ "inspect", "--type", "container", ...ids ]))
+                : [];
         } catch {
-            return compose;
+            // Do not substitute a configured port when the runtime could not be inspected.
+            return undefined;
         }
     }
 }
