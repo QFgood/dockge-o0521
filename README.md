@@ -229,3 +229,35 @@ another machine. On a new isolated Dockge instance, the optional
 aggregation, running-container count and config validation. It creates a test
 account and must not be run against an existing installation. Set
 `DOCKGE_TEST_URL` if the test instance is not at `http://127.0.0.1:15001`.
+
+## DockDesk mobile API
+
+Authenticate with `POST /api/auth/login` and send the returned token as
+`Authorization: Bearer <token>`. If the response sets `tokenRequired`, repeat
+the login request with the six-digit TOTP in the `token` field. Dockge's
+existing **Disable Auth** setting also applies to the mobile API.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/auth/me` | Identity, Dockge version and primary hostname |
+| `GET /api/stacks` | Stack status, containers, published ports and Dashboard links |
+| `GET /api/system/stats` | Host CPU, memory, load and uptime |
+| `GET /api/dashboard` | The existing Dashboard configuration and warning flag |
+| `GET /api/notifications?limit=50` | Newest notifications first and total unread count |
+| `POST /api/notifications/read` | Mark selected `ids` or `all` notifications as read |
+| `POST /api/notifications/push` | Publish a notification with `title` and `body` |
+| `DELETE /api/notifications/:id` | Remove one notification |
+
+Stack synchronization reads runtime port assignments from Docker. A stopped Stack can report declared ports from its first Compose file after
+environment substitution when the file is accessible to Dockge. Stack URLs respect Dashboard visibility and ordering. A manual
+link can be included in a Stack response when it has an explicit `stackName`
+association to a local Stack.
+
+Webhook publishers can use the value of `DOCKGE_NOTIFY_TOKEN` as a Bearer
+token for `POST /api/notifications/push`. Optional publisher fields are
+`sourceId`, `sourceName`, `level` and `targetModuleId`. The newest 200
+notifications are stored in `notifications.json` in the data directory.
+
+Run `npm test` to exercise REST endpoints, the Dashboard configuration
+store and the original Socket.IO smoke test. The integration test uses
+temporary SQLite data and a Docker CLI fixture.

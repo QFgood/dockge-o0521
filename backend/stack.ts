@@ -107,6 +107,13 @@ export class Stack {
         return fs.existsSync(this.path) && fs.statSync(this.path).isDirectory();
     }
 
+    /** Compose files reported by Docker for externally managed projects. */
+    get composeConfigFiles(): string[] {
+        return typeof this._configFilePath === "string"
+            ? this._configFilePath.split(",").map((file) => file.trim()).filter(Boolean)
+            : [];
+    }
+
     get status() : number {
         return this._status;
     }
