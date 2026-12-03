@@ -216,6 +216,8 @@ export class DockgeServer {
 
         // Create Socket.io
         this.io = new socketIO.Server(this.httpServer, {
+            // The mobile notification bus owns upgrades outside the Socket.IO path.
+            destroyUpgrade: false,
             cors,
             allowRequest: (req, callback) => {
                 let isOriginValid = true;

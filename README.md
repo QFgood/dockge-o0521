@@ -274,10 +274,11 @@ Run `npm test` to exercise REST endpoints, the Dashboard configuration
 store and the original Socket.IO smoke test. The integration test uses
 temporary SQLite data and a Docker CLI fixture.
 
-### DockDesk 通知通道
+### DockDesk 内置推送通道
 
-在 ntfy 中启用认证并创建管理员。Dockge 从 `DOCKGE_NTFY_ADMIN_USER` 和 `DOCKGE_NTFY_ADMIN_PASS` 读取凭证，也支持读取 ntfy Stack 目录下的 `.admin-password`，默认用户名为 `admin`。请限制密码文件的读取权限。ntfy 需运行支持 `/v1/dockge/config` 的版本，并发布一个手机可访问的 TCP 端口。
+Dockge 在现有 Web 端口（默认 `5001`）提供通知历史和实时订阅。DockDesk 登录后自动建立订阅，默认监听 `dockdesk`、`mediary-scout` 和 `system`。巡影可从 DockDesk 的巡影设置中一键同步发布地址和凭证。配置生效后可以停用独立 ntfy 容器。
 
-手机登录后，Dockge 从 Docker 运行时发现 ntfy，配置消息回调并签发独立的订阅、巡影发布及测试 Token。手机订阅 `dockdesk`、`mediary-scout` 和 `system`，其他 ntfy Topic 也会写入 Dockge 通知历史。回调 Token 使用 `DOCKGE_NOTIFY_TOKEN`，留空则首次注册时生成并保存在 Dockge 数据目录。
-
-特殊网络拓扑可通过 `DOCKGE_NTFY_INTERNAL_URL` 指定 Dockge 访问 ntfy 的地址，通过 `DOCKGE_NTFY_CALLBACK_URL` 指定 ntfy 可访问的完整 Dockge 回调地址，通过 `DOCKGE_NTFY_PUBLISH_URL` 指定巡影可访问的 ntfy 基础地址。手机可以在「设置 → 通知与推送」发送全链路测试消息。
+- `POST /api/notifications/channel/register` 使用当前 Dockge JWT，返回订阅地址和发布凭证。可通过 `DOCKGE_NOTIFY_TOKEN` 指定发布凭证，留空时 Dockge 会生成并保存到数据目录。
+- `POST /ntfy/:topic` 支持纯文本、JSON、`Title`、`Priority` 和 `Tags`，使用发布凭证或 Dockge JWT。
+- `/ntfy/:topics/ws` 支持逗号分隔的 Topic、Bearer JWT 或 `?auth=<JWT>`。客户端优先通过请求头传 JWT，可避免把凭证写进代理访问日志。
+- `POST /api/notifications/channel/test` 使用 Dockge JWT，同时写入历史并向在线设备广播。

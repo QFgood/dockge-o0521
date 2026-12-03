@@ -11,6 +11,8 @@ export interface NoticeInput {
     body: string;
     level: string;
     targetModuleId?: string;
+    priority?: number;
+    tags?: string[];
 }
 
 export interface Notice extends NoticeInput {
@@ -29,7 +31,9 @@ function isNotice(value: unknown): value is Notice {
         && typeof item.sourceId === "string" && typeof item.level === "string"
         && typeof item.read === "boolean"
         && (item.targetModuleId === undefined || typeof item.targetModuleId === "string")
-        && (item.sourceName === undefined || typeof item.sourceName === "string");
+        && (item.sourceName === undefined || typeof item.sourceName === "string")
+        && (item.priority === undefined || Number.isInteger(item.priority) && item.priority >= 1 && item.priority <= 5)
+        && (item.tags === undefined || Array.isArray(item.tags) && item.tags.every((tag) => typeof tag === "string"));
 }
 
 export class NotificationsStore {

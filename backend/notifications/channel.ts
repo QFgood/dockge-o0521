@@ -1,19 +1,16 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { readFile, rename, unlink, writeFile } from "node:fs/promises";
-import { hostname } from "node:os";
+import { link, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import type { IncomingMessage, Server } from "node:http";
 import path from "node:path";
-import { isIP } from "node:net";
-import { setTimeout as delay } from "node:timers/promises";
-import { accessHostname, isLocalAddress, object, parseInspectedContainers, runDocker } from "../mobile-stacks";
-import type { Config } from "../util-server";
-import type { NotificationsStore } from "./store";
+import type { Duplex } from "node:stream";
+import { WebSocket, WebSocketServer } from "ws";
+import type { Notice, NoticeInput, NotificationsStore } from "./store";
 
-const topics = [ "dockdesk", "mediary-scout", "system" ];
+const defaultTopics = [ "dockdesk", "mediary-scout", "system" ];
+const topicPattern = /^[-_a-zA-Z0-9]{1,64}$/;
 const testTitle = "DockDesk 通知通道已就绪";
-const ntfyName = /(^|[^a-z0-9])ntfy($|[^a-z0-9])/i;
-type Service = { project: string; hostPort: number; adminUrl: string; callback: string; secure: boolean };
-type Tokens = { subscriber: string; scout: string; test: string };
-type Provisioned = Service & Tokens;
+const maxTopics = 50;
+const replayLimit = 200;
 
 export class ChannelError extends Error {
     constructor(readonly status: number, message: string) {
@@ -21,9 +18,27 @@ export class ChannelError extends Error {
     }
 }
 
+interface Message {
+    event: "message";
+    id: string;
+    time: number;
+    topic: string;
+    title: string;
+    message: string;
+    priority: number;
+    tags?: string[];
+}
+
+interface Subscription {
+    socket: WebSocket;
+    topics: Set<string>;
+    alive: boolean;
+    replayQueue?: Message[];
+}
+
 async function optionalFile(file: string) {
     try {
-        return await readFile(file, "utf8");
+        return (await readFile(file, "utf8")).trim();
     } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
             throw error;
@@ -32,142 +47,135 @@ async function optionalFile(file: string) {
     }
 }
 
-async function savePrivate(file: string, value: string) {
-    const temp = `${file}.${randomBytes(8).toString("hex")}`;
-    try {
-        await writeFile(temp, value, { mode: 0o600,
-            flag: "wx" });
-        await rename(temp, file);
-    } finally {
-        await unlink(temp).catch(() => {});
-    }
+export function bearer(value?: string) {
+    return /^Bearer ([^\s]+)$/i.exec(value ?? "")?.[1];
 }
 
-function httpUrl(host: string, port: number, secure = false) {
-    return new URL(`${secure ? "https" : "http"}://${accessHostname(host)}:${port}`);
-}
-
-function override(name: string) {
-    const configured = process.env[name]?.trim();
-    if (!configured) {
+function queryToken(value: string | null) {
+    if (!value) {
         return undefined;
     }
-    try {
-        const url = new URL(configured);
-        if ([ "http:", "https:" ].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash) {
-            return url;
-        }
-    } catch {
-        // Return a configuration error without disclosing credentials.
-    }
-    throw new ChannelError(503, `Invalid ${name}`);
+    // Accept a bare JWT and the base64url Authorization value used by ntfy clients.
+    return value.includes(".") ? value : bearer(Buffer.from(value, "base64url").toString("utf8"));
 }
 
-function networks(container: unknown) {
-    return object(object(object(container).NetworkSettings).Networks);
-}
-
-async function discover(config: Config, docker: typeof runDocker): Promise<Service> {
-    const ids = (await docker([ "ps", "-q", "--filter", "label=com.docker.compose.project" ]))
-        .split(/\s+/).filter((id) => /^[a-f0-9]{12,64}$/.test(id));
-    const inspected: unknown = ids.length
-        ? JSON.parse(await docker([ "inspect", "--type", "container", ...ids ])) : [];
-    const containers = Array.isArray(inspected) ? inspected.map(object) : [];
-    const labels = (item: Record<string, unknown>) => object(object(item.Config).Labels);
-    const name = hostname();
-    const instance: Record<string, unknown> = containers.find((item) => {
-        return object(item.Config).Hostname === name ||
-            (typeof item.Id === "string" && name.length >= 12 && item.Id.startsWith(name));
-    }) ?? await docker([ "inspect", "--type", "container", hostname() ])
-        .then((result) => object(JSON.parse(result)[0])).catch(() => ({}));
-
-    const candidates = containers.flatMap((item) => {
-        const { Image } = object(item.Config);
-        const project = labels(item)["com.docker.compose.project"];
-        const [ container ] = parseInspectedContainers(JSON.stringify([ item ]));
-        if (typeof project !== "string" || !/^[a-z0-9][a-z0-9_-]*$/.test(project) ||
-            container?.state !== "running" ||
-            ![ project, container.service, Image ].some((name) => typeof name === "string" && ntfyName.test(name))) {
-            return [];
-        }
-        const bindings = object(object(item.NetworkSettings).Ports);
-        const published = container.ports.filter((port) => {
-            const entries = bindings[`${port.containerPort}/tcp`];
-            return port.protocol === "tcp" && Array.isArray(entries) && entries.some((entry) => {
-                const binding = object(entry);
-                return Number(binding.HostPort) === port.hostPort &&
-                    ![ "localhost", "127.0.0.1", "::1" ].includes(String(binding.HostIp ?? ""));
-            });
-        });
-        const port = published.find((port) => port.containerPort === 80 || port.containerPort === 443) ?? published[0];
-        return port ? [{ item,
-            project,
-            port }] : [];
-    });
-    const found = candidates.sort((a, b) => Number(ntfyName.test(b.port.service)) - Number(ntfyName.test(a.port.service)))[0];
-    if (!found) {
-        throw new ChannelError(503, "未发现运行中且已发布端口的 ntfy Stack");
-    }
-
-    const ownNetworks = networks(instance);
-    const ntfyNetworks = networks(found.item);
-    const shared = Object.keys(ownNetworks).find((name) =>
-        isIP(String(object(ownNetworks[name]).IPAddress)) && isIP(String(object(ntfyNetworks[name]).IPAddress)));
-    const gateway = (entries: Record<string, unknown>) =>
-        Object.values(entries).map((entry) => String(object(entry).Gateway ?? "")).find((ip) => isIP(ip));
-    const port = config.port ?? 5001;
-    const secure = Boolean(config.sslCert && config.sslKey);
-    const ownBindings = object(object(instance.NetworkSettings).Ports)[`${port}/tcp`];
-    const ownPublished = Array.isArray(ownBindings)
-        ? ownBindings.map(object).filter((binding) => ![ "127.0.0.1", "::1" ].includes(String(binding.HostIp)))
-            .map((binding) => Number(binding.HostPort)).find((value) => Number.isInteger(value) && value > 0 && value <= 65535)
-        : undefined;
-    const ownHostNetwork = object(instance.HostConfig).NetworkMode === "host";
-    const adminHost = shared ? String(object(ntfyNetworks[shared]).IPAddress) : gateway(ownNetworks) ?? "127.0.0.1";
-    const admin = override("DOCKGE_NTFY_INTERNAL_URL") ??
-        httpUrl(adminHost, shared ? found.port.containerPort : found.port.hostPort, found.port.containerPort === 443);
-    const callbackHost = shared ? String(object(ownNetworks[shared]).IPAddress) : gateway(ntfyNetworks) ??
-        (object(found.item.HostConfig).NetworkMode === "host" ? gateway(ownNetworks) ?? "127.0.0.1" : undefined);
-    const callbackPort = shared || ownHostNetwork || !Object.keys(instance).length ? port : ownPublished;
-    const callback = override("DOCKGE_NTFY_CALLBACK_URL") ??
-        (callbackHost && callbackPort ? new URL("/api/notifications/push", httpUrl(callbackHost, callbackPort, secure)) : undefined);
-    if (!callback) {
-        throw new ChannelError(503, "无法找到 ntfy 可访问的 Dockge 回调地址");
-    }
+function frame(item: Notice): Message {
     return {
-        project: found.project,
-        hostPort: found.port.hostPort,
-        adminUrl: admin.toString(),
-        callback: callback.toString(),
-        secure: found.port.containerPort === 443,
+        event: "message",
+        id: item.id,
+        time: Math.floor(Date.parse(item.createdAt) / 1000),
+        topic: item.sourceId,
+        title: item.title,
+        message: item.body,
+        priority: item.priority ?? (item.level === "error" ? 5 : item.level === "warning" ? 4 : 3),
+        ...(item.tags?.length ? { tags: item.tags } : {}),
+    };
+}
+
+function headerTitle(title: string) {
+    // RFC 2047 encoded-words allow real Unicode titles in byte-oriented HTTP headers.
+    return title.replace(/(\?=)[ \t]+(?==\?)/g, "$1")
+        .replace(/=\?UTF-8\?([BQ])\?([^?]+)\?=/gi, (_word, method: string, value: string) => {
+            if (method.toUpperCase() === "B") {
+                return Buffer.from(value, "base64").toString("utf8");
+            }
+            const bytes = value.replace(/_/g, " ").replace(/=([\da-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+            return Buffer.from(bytes, "latin1").toString("utf8");
+        });
+}
+
+export function ntfyInput(topic: string, body: unknown, headers: {
+    title?: string;
+    priority?: string;
+    tags?: string;
+}): NoticeInput {
+    if (!topicPattern.test(topic)) {
+        throw new ChannelError(400, "Invalid notification topic");
+    }
+    const payload = (body && typeof body === "object" && !Array.isArray(body)) ? body as Record<string, unknown> : {};
+    const title = payload.title ?? (headers.title ? headerTitle(headers.title) : topic);
+    const message = typeof body === "string" ? body : payload.message ?? payload.body;
+    if (typeof title !== "string" || !title.trim() || title.length > 200 ||
+        typeof message !== "string" || !message.trim() || message.length > 5000) {
+        throw new ChannelError(400, "Invalid notification title or message");
+    }
+    const rawPriority = payload.priority ?? headers.priority ?? 3;
+    const aliases: Record<string, number> = {
+        min: 1,
+        low: 2,
+        default: 3,
+        high: 4,
+        max: 5,
+        urgent: 5,
+    };
+    const priority = typeof rawPriority === "string" ? aliases[rawPriority.toLowerCase()] ?? Number(rawPriority) : rawPriority;
+    if (typeof priority !== "number" || !Number.isInteger(priority) || priority < 1 || priority > 5) {
+        throw new ChannelError(400, "Invalid notification priority");
+    }
+    const rawTags = payload.tags ?? headers.tags ?? [];
+    const tags = typeof rawTags === "string" ? rawTags.split(",") : rawTags;
+    if (!Array.isArray(tags) || tags.length > 30 || tags.some((tag) => typeof tag !== "string" || tag.length > 64)) {
+        throw new ChannelError(400, "Invalid notification tags");
+    }
+    const scout = /(?:mediary|scout)/i.test(topic);
+    return {
+        sourceId: topic,
+        sourceName: scout ? "巡影 Scout" : topic === "system" ? "Linux 主机" : topic === "dockdesk" ? "DockDesk" : topic,
+        title: title.trim(),
+        body: message,
+        level: priority === 5 ? "error" : priority === 4 ? "warning" : "info",
+        targetModuleId: scout ? "mediary_scout" : undefined,
+        priority,
+        tags: tags.map((tag) => tag.trim()).filter(Boolean),
     };
 }
 
 export class NotificationChannel {
-    private pending?: Promise<Provisioned>;
     private creatingSecret?: Promise<string>;
+    private readonly sockets = new WebSocketServer({
+        noServer: true,
+        maxPayload: 4096,
+    });
 
-    constructor(private readonly config: Config, private readonly docker = runDocker, private readonly request = fetch) {}
+    private readonly subscriptions = new Set<Subscription>();
 
-    private async notifySecret(create: boolean): Promise<string> {
+    constructor(private readonly dataDir: string, private readonly store: NotificationsStore) {}
+
+    private notifySecret() {
         const configured = process.env.DOCKGE_NOTIFY_TOKEN?.trim();
         if (configured) {
-            return configured;
+            return Promise.resolve(configured);
         }
-        const file = path.join(this.config.dataDir, "notify-token");
-        if (!create) {
-            return (await optionalFile(file)).trim();
-        }
+        const filename = path.join(this.dataDir, "notify-token");
         this.creatingSecret ??= (async () => {
-            const previous = (await optionalFile(file)).trim();
+            const previous = await optionalFile(filename);
             if (previous) {
                 return previous;
             }
+            await mkdir(this.dataDir, { recursive: true });
             const token = randomBytes(32).toString("hex");
-            await savePrivate(file, token + "\n");
-            return token;
-        })().finally(() => {
+            const temp = `${filename}.${randomBytes(8).toString("hex")}.tmp`;
+            try {
+                await writeFile(temp, token + "\n", {
+                    mode: 0o600,
+                    flag: "wx",
+                });
+                await link(temp, filename);
+                return token;
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+                    const persisted = await optionalFile(filename);
+                    if (persisted) {
+                        return persisted;
+                    }
+                }
+                throw error;
+            } finally {
+                await rm(temp, { force: true });
+            }
+        })().catch((error) => {
             this.creatingSecret = undefined;
+            throw error;
         });
         return this.creatingSecret;
     }
@@ -176,172 +184,167 @@ export class NotificationChannel {
         if (!token) {
             return false;
         }
-        const secret = await this.notifySecret(false);
+        const secret = await this.notifySecret();
         const digest = (value: string) => createHash("sha256").update(value).digest();
-        return Boolean(secret) && timingSafeEqual(digest(token), digest(secret));
+        return timingSafeEqual(digest(token), digest(secret));
     }
 
-    private async json(base: string, route: string, auth: string, method = "GET", body?: unknown, allowConflict = false) {
-        let res: Response;
-        try {
-            const url = new URL(base);
-            url.pathname = url.pathname.replace(/\/$/, "") + route.split("?")[0];
-            url.search = route.includes("?") ? route.slice(route.indexOf("?")) : "";
-            res = await this.request(url, {
-                method,
-                headers: { Authorization: auth,
-                    "Content-Type": "application/json" },
-                body: body === undefined ? undefined : JSON.stringify(body),
-                redirect: "error",
-                signal: AbortSignal.timeout(6000),
-            });
-        } catch {
-            throw new ChannelError(502, "Dockge 无法连接 ntfy");
-        }
-        if (!res.ok && !(allowConflict && res.status === 409)) {
-            await res.body?.cancel();
-            throw new ChannelError(502, `ntfy 请求失败（HTTP ${res.status}）`);
-        }
-        return res.json().catch(() => null) as Promise<unknown>;
-    }
-
-    private async provision(): Promise<Provisioned> {
-        const service = await discover(this.config, this.docker);
-        const username = process.env.DOCKGE_NTFY_ADMIN_USER?.trim() || "admin";
-        const password = process.env.DOCKGE_NTFY_ADMIN_PASS ||
-            (await optionalFile(path.join(this.config.stacksDir, service.project, ".admin-password"))).replace(/\r?\n$/, "");
-        if (!password || username.includes(":")) {
-            throw new ChannelError(503, "Dockge 缺少 ntfy 管理员凭证");
-        }
-        const admin = "Basic " + Buffer.from(`${username}:${password}`).toString("base64");
-        const notify = await this.notifySecret(true);
-        const namespace = createHash("sha256").update(notify).digest("hex").slice(0, 16);
-        const tokenFile = path.join(this.config.dataDir, "ntfy-client-token.json");
-        let cached: Record<string, unknown> = {};
-        try {
-            cached = object(JSON.parse(await optionalFile(tokenFile) || "{}"));
-        } catch (error) {
-            if (!(error instanceof SyntaxError)) {
-                throw error;
-            }
-        }
-
-        const tokens = {} as Tokens;
-        const access = {
-            subscriber: topics.map((topic) => [ topic, "ro" ]),
-            scout: [[ "mediary-scout", "wo" ]],
-            test: [[ "dockdesk", "wo" ]],
-        } as const;
-        const users = await this.json(service.adminUrl, "/v1/users", admin);
-        if (!Array.isArray(users)) {
-            throw new ChannelError(502, "ntfy 用户响应无效");
-        }
-        for (const kind of [ "subscriber", "scout", "test" ] as const) {
-            const user = `dockdesk-${kind}-${namespace}`;
-            const existing = users.map(object).find((entry) => entry.username === user);
-            if (existing?.role === "admin") {
-                throw new ChannelError(502, "ntfy 专用账号权限不正确");
-            }
-            if (!existing) {
-                await this.json(service.adminUrl, "/v1/users", admin, "POST", {
-                    username: user,
-                    password: randomBytes(24).toString("hex"),
-                }, true);
-            }
-            await this.json(service.adminUrl, "/v1/users/access", admin, "PUT", {
-                username: user,
-                topic: "*",
-                permission: "deny",
-            });
-            for (const [ topic, permission ] of access[kind]) {
-                await this.json(service.adminUrl, "/v1/users/access", admin, "PUT", { username: user,
-                    topic,
-                    permission });
-            }
-            const label = "Dockge managed";
-            // The native admin token endpoint issues a token for the scoped user.
-            // /v1/account/token under the administrator's identity would produce an admin token.
-            const list = await this.json(service.adminUrl, `/v1/users/tokens?username=${user}`, admin);
-            if (!Array.isArray(list)) {
-                throw new ChannelError(502, "ntfy Token 响应无效");
-            }
-            const registered = list.map(object).filter((entry) => entry.label === label && entry.expires === 0);
-            const token = registered.find((entry) => entry.token === cached[kind])?.token ?? registered[0]?.token ??
-                object(await this.json(service.adminUrl, "/v1/users/tokens", admin, "POST", {
-                    username: user,
-                    label,
-                    expires: 0,
-                })).token;
-            if (typeof token !== "string" || !token) {
-                throw new ChannelError(502, "ntfy 未签发 Token");
-            }
-            tokens[kind] = token;
-        }
-
-        await savePrivate(tokenFile, JSON.stringify(tokens) + "\n");
-        await this.json(service.adminUrl, "/v1/dockge/config", admin, "PUT", {
-            forwardUrl: service.callback,
-            forwardToken: notify,
-            forwardTopics: [],
-        });
-        return { ...service,
-            ...tokens };
-    }
-
-    private channel() {
-        this.pending ??= this.provision().finally(() => {
-            this.pending = undefined;
-        });
-        return this.pending;
-    }
-
-    async register(host: string) {
-        const result = await this.channel();
-        const base = httpUrl(host, result.hostPort, result.secure);
-        if (base.username || base.password || base.pathname !== "/" || base.search || base.hash) {
-            throw new ChannelError(400, "无效的请求主机");
-        }
-        const ws = new URL(`/${topics.join(",")}/ws`, base);
-        ws.protocol = result.secure ? "wss:" : "ws:";
-        const publish = override("DOCKGE_NTFY_PUBLISH_URL") ??
-            (isLocalAddress(host) ? new URL(result.adminUrl) : base);
+    async register(origin: URL, token: string) {
+        const base = new URL("/ntfy", origin);
+        const ws = new URL(`/ntfy/${defaultTopics.join(",")}/ws`, origin);
+        ws.protocol = base.protocol === "https:" ? "wss:" : "ws:";
         return {
             ok: true,
             enabled: true,
-            ntfyUrl: base.origin,
+            builtIn: true,
+            ntfyUrl: base.toString(),
             wsUrl: ws.toString(),
-            topics,
-            token: result.subscriber,
+            topics: defaultTopics,
+            token,
+            publishUrl: base.toString(),
+            publishToken: await this.notifySecret(),
             forwardConfigured: true,
-            publishUrl: publish.toString(),
-            publishToken: result.scout,
         };
     }
 
-    async test(notifications: NotificationsStore) {
-        const result = await this.channel();
-        const message = "来自 Dockge 的全链路测试 · " + randomBytes(8).toString("hex");
-        const sent = object(await this.json(result.adminUrl, "/", "Bearer " + result.test, "POST", {
-            topic: "dockdesk",
-            title: testTitle,
-            message,
-            priority: 3,
-        }));
-        if (typeof sent.id !== "string") {
-            throw new ChannelError(502, "ntfy 未确认发送");
-        }
-        const deadline = Date.now() + 6000;
-        do {
-            const { items } = await notifications.list(50);
-            const item = items.find((entry) => entry.sourceId === "dockdesk" && entry.title === testTitle && entry.body === message);
-            if (item) {
-                return { ok: true,
-                    published: true,
-                    historyStored: true,
-                    messageId: sent.id };
+    async publish(input: NoticeInput) {
+        const item = await this.store.push(input);
+        const message = frame(item);
+        for (const subscription of this.subscriptions) {
+            if (!subscription.topics.has(message.topic)) {
+                continue;
             }
-            await delay(200);
-        } while (Date.now() < deadline);
-        throw new ChannelError(502, "ntfy 已发送测试通知，但 Dockge 尚未收到回调");
+            if (subscription.replayQueue) {
+                if (subscription.replayQueue.length >= replayLimit) {
+                    subscription.socket.terminate();
+                } else {
+                    subscription.replayQueue.push(message);
+                }
+            } else {
+                this.send(subscription.socket, message);
+            }
+        }
+        return { item,
+            message };
+    }
+
+    async test() {
+        const { message } = await this.publish(ntfyInput("dockdesk", {
+            title: testTitle,
+            message: "来自 Dockge 内置推送通道的测试通知",
+        }, {}));
+        return {
+            ok: true,
+            published: true,
+            historyStored: true,
+            messageId: message.id,
+        };
+    }
+
+    attach(server: Server, authenticate: (token?: string) => Promise<boolean>) {
+        const heartbeat = setInterval(() => {
+            for (const entry of this.subscriptions) {
+                if (!entry.alive || entry.socket.bufferedAmount > 256 * 1024) {
+                    entry.socket.terminate();
+                    continue;
+                }
+                entry.alive = false;
+                entry.socket.ping();
+                this.send(entry.socket, {
+                    event: "keepalive",
+                    time: Math.floor(Date.now() / 1000),
+                });
+            }
+        }, 30000);
+        heartbeat.unref();
+        server.once("close", () => {
+            clearInterval(heartbeat);
+            for (const { socket } of this.subscriptions) {
+                socket.terminate();
+            }
+            this.sockets.close();
+        });
+        server.on("upgrade", (req, socket, head) => {
+            if (req.url?.startsWith("/socket.io/")) {
+                return;
+            }
+            const timeout = setTimeout(() => socket.destroy(), 5000);
+            const swallowError = () => socket.destroy();
+            socket.once("error", swallowError);
+            void this.upgrade(req, socket, head, authenticate).catch(() => socket.destroy()).finally(() => {
+                clearTimeout(timeout);
+                socket.removeListener("error", swallowError);
+            });
+        });
+    }
+
+    private async upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, verify: (token?: string) => Promise<boolean>) {
+        const url = new URL(req.url ?? "/", "http://localhost");
+        const match = /^\/ntfy\/([^/]+)\/ws\/?$/.exec(url.pathname);
+        if (!match) {
+            return socket.destroy();
+        }
+        const topics = match[1].split(",");
+        if (topics.length > maxTopics || topics.some((topic) => !topicPattern.test(topic))) {
+            return socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        }
+        const token = req.headers.authorization === undefined ? queryToken(url.searchParams.get("auth")) : bearer(req.headers.authorization);
+        if (!token || !await verify(token)) {
+            return socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        }
+        if (socket.destroyed) {
+            return;
+        }
+        const since = url.searchParams.get("since");
+        this.sockets.handleUpgrade(req, socket, head, (ws) => {
+            const entry: Subscription = {
+                socket: ws,
+                topics: new Set(topics),
+                alive: true,
+                replayQueue: since ? [] : undefined,
+            };
+            this.subscriptions.add(entry);
+            ws.on("error", () => ws.terminate());
+            ws.on("close", () => this.subscriptions.delete(entry));
+            ws.on("pong", () => {
+                entry.alive = true;
+            });
+            this.send(ws, {
+                event: "open",
+                time: Math.floor(Date.now() / 1000),
+            });
+            if (since) {
+                void this.replay(entry, since).catch(() => ws.terminate());
+            }
+        });
+    }
+
+    private async replay(entry: Subscription, since: string) {
+        const { items } = await this.store.list(replayLimit);
+        const offset = since === "all" ? items.length : items.findIndex((item) => item.id === since);
+        const replayed = new Set<string>();
+        for (const item of items.slice(0, Math.max(offset, 0)).reverse()) {
+            if (entry.topics.has(item.sourceId)) {
+                replayed.add(item.id);
+                this.send(entry.socket, frame(item));
+            }
+        }
+        for (const message of entry.replayQueue ?? []) {
+            if (!replayed.has(message.id)) {
+                this.send(entry.socket, message);
+            }
+        }
+        entry.replayQueue = undefined;
+    }
+
+    private send(socket: WebSocket, value: unknown) {
+        if (socket.readyState !== WebSocket.OPEN) {
+            return;
+        }
+        if (socket.bufferedAmount > 256 * 1024) {
+            socket.terminate();
+            return;
+        }
+        socket.send(JSON.stringify(value));
     }
 }
