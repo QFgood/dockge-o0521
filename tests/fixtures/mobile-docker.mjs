@@ -33,14 +33,14 @@ if (args[0] === "compose" && args.includes("ls")) {
         console.log(JSON.stringify([{ Service: "web", Name: "stopped-web-1", State: "exited", Publishers: [] }]));
     }
 } else if (args[0] === "ps" && args.includes("label=com.docker.compose.project=dashboard-demo")) {
-    console.log("abcdef123456\nabcdef123457");
+    console.log("abcdef123456");
 } else if (args[0] === "inspect" && args.includes("abcdef123456")) {
     console.log(JSON.stringify([{
         Name: "/dashboard-demo-web-1",
         Config: { Labels: { "com.docker.compose.service": "web" } },
         State: { Status: "running", Health: { Status: "healthy" } },
         NetworkSettings: { Ports: {
-            "3000/tcp": [{ HostIp: "0.0.0.0", HostPort: "18080" }, { HostIp: "::", HostPort: "18080" }],
+            "3000/tcp": [{ HostIp: "0.0.0.0", HostPort: "3004" }, { HostIp: "::", HostPort: "3004" }],
             "53/udp": [{ HostIp: "0.0.0.0", HostPort: "18083" }],
             "443/tcp": null,
         } },
@@ -59,6 +59,6 @@ if (args[0] === "compose" && args.includes("ls")) {
         State: { Status: "running" },
         NetworkSettings: { Ports: { "80/tcp": [{ HostIp: "0.0.0.0", HostPort: "18443" }] } },
     }]));
-} else {
+} else if (args[0] !== "ps" || !args.includes("-q")) {
     process.exitCode = 1;
 }

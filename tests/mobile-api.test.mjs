@@ -17,7 +17,7 @@ import { Database } from "../backend/database.ts";
 import { DashboardConfigStore } from "../backend/dashboard/config.ts";
 import { DockgeServer } from "../backend/dockge-server.ts";
 import { verifyLoginTotp } from "../backend/login-totp.ts";
-import { declaredPorts, MobileStackReader, parseComposeContainers } from "../backend/mobile-stacks.ts";
+import { declaredPorts, MobileStackReader, parseInspectedContainers } from "../backend/mobile-stacks.ts";
 import { NotificationsStore } from "../backend/notifications/store.ts";
 import { generatePasswordHash } from "../backend/password-hash.ts";
 import { Settings } from "../backend/settings.ts";
@@ -47,10 +47,23 @@ test("CPU deltas, Linux available memory, and the legacy TOTP secret format", ()
     assert.equal(verifyLoginTotp("x", "12345678901234567890", 59000), false);
 });
 
-test("Compose lines, JSON arrays, explicit publishes and port ranges", () => {
-    const row = { Name: "web-1", Service: "web", State: "running", Publishers: null };
-    assert.deepEqual(parseComposeContainers(JSON.stringify([row])), [row]);
-    assert.deepEqual(parseComposeContainers(JSON.stringify(row) + "\n\ninvalid\n" + JSON.stringify(row)), [row, row]);
+test("Docker inspect reads service labels and structured port bindings", () => {
+    const parsed = parseInspectedContainers(JSON.stringify([{
+        Name: "/scout-web-1", Config: { Labels: { "com.docker.compose.service": "web" } },
+        State: { Status: "running" },
+        NetworkSettings: { Ports: {
+            "3000/tcp": [{ HostIp: "0.0.0.0", HostPort: "3004" }, { HostPort: "0" }],
+            "80/tcp": null, "53/udp": [{ HostPort: "1053" }],
+        } },
+    }]));
+    assert.deepEqual(parsed[0].ports, [
+        { service: "web", hostPort: 3004, containerPort: 3000, protocol: "tcp" },
+        { service: "web", hostPort: 1053, containerPort: 53, protocol: "udp" },
+    ]);
+    assert.throws(() => parseInspectedContainers("{}"));
+});
+
+test("Compose declarations include explicit publishes and port ranges", () => {
     assert.deepEqual(declaredPorts({ services: { web: { ports: [
         "[::1]:8080:80", "8081-8082:81-82", "80", "0:80", { published: 9000, target: 53, protocol: "udp" },
     ] } } }, "nas.test"), [
@@ -248,7 +261,7 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
         assert.equal(running.runningContainers, 1);
         assert.equal(running.isManagedByDockge, true);
         assert.deepEqual(running.ports, [
-            { service: "web", hostPort: 18080, containerPort: 3000, protocol: "tcp", url: "http://nas.example:18080" },
+            { service: "web", hostPort: 3004, containerPort: 3000, protocol: "tcp", url: "http://nas.example:3004" },
             { service: "web", hostPort: 18083, containerPort: 53, protocol: "udp", url: null },
         ]);
         assert.deepEqual(running.urls, ["https://nas.example/web"]);
@@ -286,11 +299,14 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
             });
             const stack = res.stacks.find((stack) => stack.name === "dashboard-demo");
             assert.equal(res.primaryHostname, "192.168.1.10");
-            assert.equal(stack.ports[0].url, "http://192.168.1.10:18080");
+            assert.equal(stack.ports[0].url, "http://192.168.1.10:3004");
             assert.ok(stack.urls.some((url) => new URL(url).origin === "http://192.168.1.10:18080"));
         }
         const commands = (await readFile(dockerLog, "utf8")).trim().split("\n").map(JSON.parse);
-        assert.ok(commands.some((args) => args.includes("ps") && args.includes("--all") && args.includes("--format")));
+        assert.ok(commands.some((args) => args[0] === "ps" &&
+            args.includes("-q") && args.includes("label=com.docker.compose.project=external")));
+        assert.ok(commands.some((args) => args[0] === "inspect" && args.includes("123456789abc")));
+        assert.deepEqual(byName.get("external").urls, ["http://nas.example:18443"]);
         assert.ok(commands.every((args) => !args.includes("logs")));
     });
 
