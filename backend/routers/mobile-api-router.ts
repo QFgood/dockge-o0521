@@ -6,7 +6,7 @@ import { DashboardConfigStore } from "../dashboard/config";
 import type { DockgeServer } from "../dockge-server";
 import { consumeLoginTotp } from "../login-totp";
 import { log } from "../log";
-import { MobileStackReader } from "../mobile-stacks";
+import { isLocalAddress, MobileStackReader } from "../mobile-stacks";
 import { User } from "../models/user";
 import { NotificationsStore, type Notice, type NoticeInput } from "../notifications/store";
 import { shake256, SHAKE256_LENGTH, verifyPassword } from "../password-hash";
@@ -87,7 +87,8 @@ function authorize(server: DockgeServer, allowNotifyToken = false): RequestHandl
 
 async function primaryHostname(req: Request): Promise<string> {
     const configured = await Settings.get("primaryHostname");
-    return (typeof configured === "string" ? configured.trim() : "") || req.hostname;
+    const hostname = typeof configured === "string" ? configured.trim() : "";
+    return hostname && !isLocalAddress(hostname) ? hostname : req.hostname;
 }
 
 function text(value: unknown, max: number): string | undefined {

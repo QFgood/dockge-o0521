@@ -5,14 +5,14 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { parse as parseEnv } from "dotenv";
 import yaml from "yaml";
-import { envsubstYAML, parseDockerPort } from "../common/util-common";
+import { envsubstYAML, parseDockerPort, RUNNING } from "../common/util-common";
 import type { DashboardConfigStore } from "./dashboard/config";
 import type { DockgeServer } from "./dockge-server";
 import { Stack } from "./stack";
 
 type DashboardConfig = Awaited<ReturnType<DashboardConfigStore["load"]>>["config"];
 type ScanDocker = typeof runDocker;
-type Port = { hostPort: number; containerPort: number; protocol: string };
+type Port = { service: string; hostPort: number; containerPort: number; protocol: string };
 type Container = { Service: string; Name: string; State: string; Health?: string; Publishers?: unknown };
 
 const execute = promisify(execFile);
@@ -38,12 +38,13 @@ function portNumber(value: unknown): number {
     return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
 }
 
-function asPort(host: unknown, target: unknown, transport: unknown): Port[] {
+function asPort(service: string, host: unknown, target: unknown, transport: unknown): Port[] {
     const hostPort = portNumber(host);
     const containerPort = portNumber(target);
     const protocol = typeof transport === "string" ? transport.toLowerCase() : "tcp";
     return hostPort && containerPort && [ "tcp", "udp", "sctp" ].includes(protocol)
-        ? [{ hostPort,
+        ? [{ service,
+            hostPort,
             containerPort,
             protocol }]
         : [];
@@ -76,8 +77,8 @@ export function parseComposeContainers(stdout: string): Container[] {
 
 export function declaredPorts(compose: unknown, hostname: string): Port[] {
     const ports: Port[] = [];
-    for (const service of Object.values(object(object(compose).services))) {
-        const entries = object(service).ports;
+    for (const [ service, config ] of Object.entries(object(object(compose).services))) {
+        const entries = object(config).ports;
         if (!Array.isArray(entries)) {
             continue;
         }
@@ -115,7 +116,7 @@ export function declaredPorts(compose: unknown, hostname: string): Port[] {
             // A published range for one target represents a pool of possible ports.
             const additional = lastHost - firstHost === lastTarget - firstTarget ? lastHost - firstHost : 0;
             for (let offset = 0; offset <= additional; offset++) {
-                ports.push(...asPort(firstHost + offset, firstTarget + offset, protocol));
+                ports.push(...asPort(service, firstHost + offset, firstTarget + offset, protocol));
             }
         }
     }
@@ -130,7 +131,15 @@ function parseYaml(text: string): unknown {
     }
 }
 
-function stackUrls(stackName: string, compose: unknown, config: DashboardConfig): string[] {
+export function isLocalAddress(host: string): boolean {
+    return [ "localhost", "127.0.0.1", "0.0.0.0", "::1", "::" ].includes(host.toLowerCase().replace(/^\[|\]$|\.$/g, ""));
+}
+
+function accessHostname(hostname: string): string {
+    return hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
+}
+
+function stackUrls(stackName: string, compose: unknown, config: DashboardConfig, hostname: string): string[] {
     const groups = new Map(config.groups.filter((group) => group.enabled).map((group) => [ group.id, group.order ]));
     const groupDefault = config.groups[0].id;
     const overrides = config.stackLinkOverrides as Record<string, { groupId?: string; order?: number; hidden?: boolean }>;
@@ -169,7 +178,15 @@ function stackUrls(stackName: string, compose: unknown, config: DashboardConfig)
         try {
             const value = new URL(link.url);
             if ([ "http:", "https:" ].includes(value.protocol) && !value.username && !value.password) {
-                urls.add(link.url);
+                if (isLocalAddress(value.hostname)) {
+                    if (!hostname || isLocalAddress(hostname)) {
+                        continue;
+                    }
+                    value.hostname = accessHostname(hostname);
+                    urls.add(value.toString());
+                } else {
+                    urls.add(link.url);
+                }
             }
         } catch {
             // Ignore invalid Compose links.
@@ -231,12 +248,12 @@ export class MobileStackReader {
                 const publishers = container.Publishers;
                 return Array.isArray(publishers) ? publishers.flatMap((raw) => {
                     const item = object(raw);
-                    return asPort(item.PublishedPort, item.TargetPort, item.Protocol);
+                    return asPort(container.Service, item.PublishedPort, item.TargetPort, item.Protocol);
                 }) : [];
             });
         } else {
             ports = [];
-            if (composeText) {
+            if (composeText && (containers.length > 0 || stack.status !== RUNNING)) {
                 const globalEnv = managed ? await readFile(path.join(stack.path, "../global.env"), "utf8").catch(() => "") : "";
                 const localEnv = managed ? stack.composeENV :
                     await readFile(path.join(path.dirname(files[0]), ".env"), "utf8").catch(() => "");
@@ -251,44 +268,51 @@ export class MobileStackReader {
                 }
             }
         }
+        const uniquePorts = new Map<string, Port>();
+        for (const port of ports) {
+            const key = `${port.service}:${port.hostPort}:${port.containerPort}`;
+            if (!uniquePorts.has(key) || port.protocol === "tcp") {
+                uniquePorts.set(key, port);
+            }
+        }
         return {
             name: stack.name,
             status: stack.status,
             isManagedByDockge: managed,
             runningContainers: running.length,
-            urls: stackUrls(stack.name, parseYaml(composeText), dashboard),
-            ports: [ ...new Map(ports.map((port) =>
-                [ `${port.hostPort}:${port.containerPort}/${port.protocol}`, port ])).values() ],
+            urls: stackUrls(stack.name, parseYaml(composeText), dashboard, hostname),
+            ports: [ ...uniquePorts.values() ].map((port) => ({
+                ...port,
+                url: port.protocol === "tcp" && hostname && !isLocalAddress(hostname)
+                    ? `http://${accessHostname(hostname)}:${port.hostPort}` : null,
+            })),
             services: Object.fromEntries(services),
         };
     }
 
     private async containers(stack: Stack, managed: boolean, files: string[]): Promise<Container[]> {
+        let compose: Container[] = [];
         try {
             if (managed || files.length > 0) {
                 const command = [ "ps", "--all", "--format", "json" ];
                 const args = managed ? stack.getComposeOptions(command[0], ...command.slice(1)) :
                     [ "compose", "--project-name", stack.name, ...files.flatMap((file) => [ "-f", file ]), ...command ];
-                return parseComposeContainers(await this.docker(args, managed ? stack.path : path.dirname(files[0])));
+                compose = parseComposeContainers(await this.docker(args, managed ? stack.path : path.dirname(files[0])));
             }
         } catch {
-            if (managed) {
-                // Unstarted or unavailable projects can still report their declared ports.
-                return [];
-            }
+            // Engine inspection also works when the Compose files are unavailable.
         }
 
-        // Docker may report external Compose files that aren't mounted into Dockge.
         try {
             const ids = (await this.docker([
                 "ps", "--all", "--quiet", "--filter", `label=com.docker.compose.project=${stack.name}`,
             ])).split(/\s+/).filter((id) => /^[a-f0-9]{12,64}$/.test(id));
             if (!ids.length) {
-                return [];
+                return compose;
             }
-            const result: unknown = JSON.parse(await this.docker([ "inspect", ...ids ]));
+            const result: unknown = JSON.parse(await this.docker([ "inspect", "--type", "container", ...ids ]));
             if (!Array.isArray(result)) {
-                return [];
+                return compose;
             }
             return result.map((raw): Container => {
                 const item = object(raw);
@@ -309,7 +333,7 @@ export class MobileStackReader {
                 };
             });
         } catch {
-            return [];
+            return compose;
         }
     }
 }
