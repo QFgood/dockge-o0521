@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { MainRouter } from "./routers/main-router";
+import { MobileApiRouter } from "./routers/mobile-api-router";
 import * as fs from "node:fs";
 import { PackageJson } from "type-fest";
 import { Database } from "./database";
@@ -52,6 +53,7 @@ export class DockgeServer {
      */
     routerList : Router[] = [
         new MainRouter(),
+        new MobileApiRouter(),
     ];
 
     /**

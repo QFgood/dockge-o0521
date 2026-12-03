@@ -1,0 +1,376 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash, createHmac } from "node:crypto";
+import { once } from "node:events";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import jwt from "jsonwebtoken";
+import { R } from "redbean-node";
+import { io } from "socket.io-client";
+import { Database } from "../backend/database.ts";
+import { DashboardConfigStore } from "../backend/dashboard/config.ts";
+import { DockgeServer } from "../backend/dockge-server.ts";
+import { verifyLoginTotp } from "../backend/login-totp.ts";
+import { declaredPorts, MobileStackReader, parseComposeContainers } from "../backend/mobile-stacks.ts";
+import { NotificationsStore } from "../backend/notifications/store.ts";
+import { generatePasswordHash } from "../backend/password-hash.ts";
+import { Settings } from "../backend/settings.ts";
+import { cpuUsage, parseMeminfo } from "../backend/system-stats.ts";
+
+const exec = promisify(execFile);
+const login = { username: "cloudtest", password: "CloudTest1234!" };
+
+function currentTotp(secret, now = Date.now()) {
+    const counter = Buffer.alloc(8);
+    counter.writeBigUInt64BE(BigInt(Math.floor(now / 30000)));
+    const hash = createHmac("sha1", secret).update(counter).digest();
+    const offset = hash.at(-1) & 0xf;
+    return String((hash.readUInt32BE(offset) & 0x7fffffff) % 1000000).padStart(6, "0");
+}
+
+test("CPU deltas, Linux available memory, and the legacy TOTP secret format", () => {
+    const cpu = (user, idle) => ({ model: "fixture", speed: 1, times: { user, idle, nice: 0, sys: 0, irq: 0 } });
+    assert.equal(cpuUsage([cpu(1000, 1000)], [cpu(1001, 1002)]), 33.3);
+    assert.equal(cpuUsage([cpu(1000, 1000)], [cpu(1000, 1000)]), 0);
+    assert.equal(cpuUsage([cpu(1000, 1000)], []), 0);
+    assert.deepEqual(parseMeminfo("MemTotal: 2000 kB\nMemFree: 10 kB\nMemAvailable: 1200 kB\n"),
+        { total: 2048000, available: 1228800 });
+    assert.equal(parseMeminfo("MemTotal: 2000 kB\nMemFree: 10 kB\n"), null);
+    assert.equal(verifyLoginTotp("287082", "12345678901234567890", 59000), true);
+    assert.equal(verifyLoginTotp("287082", "12345678901234567890", 120000), false);
+    assert.equal(verifyLoginTotp("x", "12345678901234567890", 59000), false);
+});
+
+test("Compose lines, JSON arrays, explicit publishes and port ranges", () => {
+    const row = { Name: "web-1", Service: "web", State: "running", Publishers: null };
+    assert.deepEqual(parseComposeContainers(JSON.stringify([row])), [row]);
+    assert.deepEqual(parseComposeContainers(JSON.stringify(row) + "\n\ninvalid\n" + JSON.stringify(row)), [row, row]);
+    assert.deepEqual(declaredPorts({ services: { web: { ports: [
+        "[::1]:8080:80", "8081-8082:81-82", "80", "0:80", { published: 9000, target: 53, protocol: "udp" },
+    ] } } }, "nas.test"), [
+        { hostPort: 8080, containerPort: 80, protocol: "tcp" },
+        { hostPort: 8081, containerPort: 81, protocol: "tcp" },
+        { hostPort: 8082, containerPort: 82, protocol: "tcp" },
+        { hostPort: 9000, containerPort: 53, protocol: "udp" },
+    ]);
+});
+
+test("notification writes serialize, survive reopen, retain 200 and preserve corrupt files", async (t) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "dockge-notices-test-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const store = new NotificationsStore(dir);
+    const pushed = await Promise.all(Array.from({ length: 205 }, (_, index) => store.push({
+        title: String(index), body: "", sourceId: "system", level: "info",
+    })));
+    assert.equal(new Set(pushed.map((item) => item.id)).size, 205);
+    const reopened = new NotificationsStore(dir);
+    const { items, unreadCount } = await reopened.list(205);
+    assert.equal(unreadCount, 200);
+    assert.equal(items.length, 200);
+    assert.equal(items[0].title, "204");
+    assert.equal(items.at(-1).title, "5");
+    assert.equal(await reopened.read([items[0].id], false), 199);
+    assert.equal(await reopened.delete(items[0].id), true);
+    assert.deepEqual(await readdir(dir), ["notifications.json"]);
+    const file = path.join(dir, "notifications.json");
+    await writeFile(file, "{broken");
+    await assert.rejects(reopened.push({ title: "fail", body: "", sourceId: "system", level: "info" }));
+    assert.equal(await readFile(file, "utf8"), "{broken");
+});
+
+test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeout: 60000 }, async (t) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "dockge-mobile-test-"));
+    const dataDir = path.join(dir, "data");
+    const stacksDir = path.join(dir, "stacks");
+    const bin = path.join(dir, "bin");
+    const externalDir = path.join(dir, "external-config");
+    const dockerLog = path.join(dir, "docker.log");
+    const notifyToken = "fixture-notify-token";
+    const original = {};
+    const vars = {
+        NODE_ENV: "development",
+        DOCKGE_DATA_DIR: dataDir,
+        DOCKGE_STACKS_DIR: stacksDir,
+        DOCKGE_NOTIFY_TOKEN: notifyToken,
+        DOCKGE_SSL_KEY: "",
+        DOCKGE_SSL_CERT: "",
+        DOCKGE_TEST_DOCKER_LOG: dockerLog,
+        DOCKGE_TEST_EXTERNAL_COMPOSE: path.join(externalDir, "compose.yaml"),
+        DOCKGE_TEST_NODE: process.execPath,
+        DOCKGE_TEST_DOCKER_FIXTURE: fileURLToPath(new URL("./fixtures/mobile-docker.mjs", import.meta.url)),
+        PATH: bin + path.delimiter + process.env.PATH,
+    };
+    for (const [key, value] of Object.entries(vars)) {
+        original[key] = process.env[key];
+        process.env[key] = value;
+    }
+    let server;
+    const processEvents = ["uncaughtException", "unhandledRejection"];
+    const processListeners = new Map(processEvents.map((event) => [event, process.listeners(event)]));
+    t.after(async () => {
+        if (server) {
+            await new Promise((resolve) => server.io.close(resolve));
+            Settings.stopCacheCleaner();
+            await Database.close();
+        }
+        for (const [event, originalListeners] of processListeners) {
+            for (const listener of process.listeners(event)) {
+                if (!originalListeners.includes(listener)) process.removeListener(event, listener);
+            }
+        }
+        for (const [key, value] of Object.entries(original)) {
+            if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
+        await rm(dir, { recursive: true, force: true });
+    });
+
+    await mkdir(path.join(stacksDir, "dashboard-demo"), { recursive: true });
+    await mkdir(path.join(stacksDir, "stopped"), { recursive: true });
+    await mkdir(bin);
+    await mkdir(externalDir);
+    await writeFile(path.join(externalDir, "compose.yaml"),
+        'services:\n  web:\n    image: nginx\n    ports:\n      - "${WEB_PORT}:80"\n');
+    await writeFile(path.join(externalDir, ".env"), "WEB_PORT=18500\n");
+    await copyFile(new URL("./fixtures/dashboard-demo/compose.yaml", import.meta.url),
+        path.join(stacksDir, "dashboard-demo/compose.yaml"));
+    await writeFile(path.join(stacksDir, "stopped", "compose.yaml"),
+        'services:\n  web:\n    image: nginx\n    ports:\n      - "${HOST_PORT}:8080"\n      - target: 53\n        published: 1053\n        protocol: udp\n');
+    await writeFile(path.join(stacksDir, "stopped", ".env"), "HOST_PORT=18100\n");
+    await writeFile(path.join(bin, "docker"),
+        '#!/bin/sh\nexec "$DOCKGE_TEST_NODE" "$DOCKGE_TEST_DOCKER_FIXTURE" "$@"\n', { mode: 0o700 });
+
+    server = new DockgeServer();
+    server.indexHTML = "<!doctype html><title>Dockge Web fixture</title>";
+    server.initDataDir();
+    await Database.init(server);
+    server.jwtSecret = (await server.initJWTSecret()).value;
+    server.needSetup = true;
+    server.httpServer.listen(0, "127.0.0.1");
+    await once(server.httpServer, "listening");
+    const address = server.httpServer.address();
+    const base = "http://127.0.0.1:" + address.port;
+
+    const request = async (route, { method = "GET", body, token, headers = {} } = {}) => {
+        const response = await fetch(base + "/api" + route, {
+            method,
+            headers: {
+                ...(token ? { Authorization: "Bearer " + token } : {}),
+                ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+                ...headers,
+            },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        });
+        const json = response.status === 204 ? null : await response.json();
+        return { status: response.status, json, headers: response.headers };
+    };
+
+    await t.test("existing Web SPA and dashboard Socket.IO smoke test", async () => {
+        assert.equal(await (await fetch(base + "/")).text(), server.indexHTML);
+        assert.equal(await (await fetch(base + "/compose/dashboard-demo")).text(), server.indexHTML);
+        const result = await exec(process.execPath, ["tests/cloud-smoke.mjs"], {
+            env: { ...process.env, DOCKGE_TEST_URL: base },
+            timeout: 15000,
+        });
+        assert.match(result.stdout, /Cloud smoke test passed/);
+    });
+
+    let token;
+    let userId;
+    await t.test("JSON CORS preflight, auth and no SPA catch-all for API routes", async () => {
+        const preflight = await request("/notifications/push", {
+            method: "OPTIONS", headers: { Origin: "https://dockdesk.example" },
+        });
+        assert.equal(preflight.status, 204);
+        assert.equal(preflight.headers.get("access-control-allow-origin"), "*");
+        assert.match(preflight.headers.get("access-control-allow-headers"), /Authorization/);
+        for (const [route, method] of [
+            ["/auth/me", "GET"], ["/stacks", "GET"], ["/system/stats", "GET"], ["/dashboard", "GET"],
+            ["/notifications", "GET"], ["/notifications/read", "POST"],
+            ["/notifications/push", "POST"], ["/notifications/unknown", "DELETE"],
+        ]) {
+            const blocked = await request(route, { method });
+            assert.equal(blocked.status, 401, route);
+            assert.deepEqual(blocked.json, { ok: false, msg: "authInvalidToken" });
+        }
+        assert.equal((await request("/does-not-exist")).status, 404);
+        assert.equal((await request("/auth/login", { method: "POST", body: {} })).status, 400);
+        assert.equal((await request("/auth/login", { method: "POST", body: { ...login, password: "wrong" } })).status, 401);
+        const auth = await request("/auth/login", { method: "POST", body: login });
+        assert.equal(auth.status, 200);
+        assert.equal(auth.json.ok, true);
+        assert.equal(auth.json.tokenRequired, false);
+        token = auth.json.token;
+        userId = auth.json.user.id;
+        assert.deepEqual(auth.json.user, { id: userId, username: login.username });
+        const identity = await request("/auth/me", { token });
+        assert.deepEqual(identity.json, {
+            ok: true, version: server.packageJSON.version, primaryHostname: "127.0.0.1",
+            user: { id: userId, username: login.username },
+        });
+        const incorrectHash = jwt.sign({ username: login.username, h: "stale" }, server.jwtSecret);
+        const bad = [ "bad-token", incorrectHash, jwt.sign({ username: "ghost", h: "abc" }, server.jwtSecret) ];
+        for (const jwt of bad) {
+            assert.deepEqual((await request("/auth/me", { token: jwt })).json, { ok: false, msg: "authInvalidToken" });
+        }
+        const large = await request("/auth/login", { method: "POST", body: { ...login, password: "x".repeat(1024 * 1024) } });
+        assert.equal(large.status, 413);
+        const badJson = await fetch(base + "/api/auth/login", {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: "{bad",
+        });
+        assert.equal(badJson.status, 400);
+        assert.equal((await badJson.json()).ok, false);
+    });
+
+    await t.test("runtime ports, stopped declarations, external stacks and dashboard links", async () => {
+        await Settings.set("primaryHostname", "nas.example");
+        const store = new DashboardConfigStore(dataDir);
+        const { config } = await store.load();
+        const originalUrl = "http://127.0.0.1:18080";
+        const idHash = createHash("sha256").update(originalUrl).digest("hex").slice(0, 24);
+        const overrideKey = "stack:local:dashboard-demo:" + idHash;
+        config.stackLinkOverrides[overrideKey] = { hidden: true };
+        config.manualLinks.push({
+            id: "manual:mobile", name: "Alternate", stackName: "dashboard-demo", url: "https://nas.example/web", groupId: "lan",
+            source: "manual", enabled: true, order: 1, openInNewTab: true,
+        });
+        await store.save(config);
+        const reply = await request("/stacks", { token });
+        assert.equal(reply.status, 200);
+        assert.equal(reply.json.primaryHostname, "nas.example");
+        const byName = new Map(reply.json.stacks.map((stack) => [stack.name, stack]));
+        const running = byName.get("dashboard-demo");
+        assert.equal(running.runningContainers, 1);
+        assert.equal(running.isManagedByDockge, true);
+        assert.deepEqual(running.ports, [
+            { hostPort: 18082, containerPort: 80, protocol: "tcp" },
+            { hostPort: 18083, containerPort: 53, protocol: "udp" },
+        ]);
+        assert.deepEqual(running.urls, ["https://nas.example/web"]);
+        assert.deepEqual(running.services.web, [{ name: "dashboard-demo-web-1", status: "healthy" }]);
+        assert.equal(byName.get("stopped").runningContainers, 0);
+        assert.deepEqual(byName.get("stopped").ports, [
+            { hostPort: 18100, containerPort: 8080, protocol: "tcp" },
+            { hostPort: 1053, containerPort: 53, protocol: "udp" },
+        ]);
+        assert.equal(byName.get("external").isManagedByDockge, false);
+        assert.equal(byName.get("external").runningContainers, 1);
+        assert.deepEqual(byName.get("external").ports, [{ hostPort: 18443, containerPort: 80, protocol: "tcp" }]);
+        assert.equal(byName.get("external-stopped").runningContainers, 0);
+        assert.deepEqual(byName.get("external-stopped").ports, [{ hostPort: 18500, containerPort: 80, protocol: "tcp" }]);
+        assert.deepEqual((await request("/dashboard", { token })).json, await store.load());
+        assert.equal((await request("/auth/me", { token })).json.primaryHostname, "nas.example");
+        const commands = (await readFile(dockerLog, "utf8")).trim().split("\n").map(JSON.parse);
+        assert.ok(commands.some((args) => args.includes("ps") && args.includes("--all") && args.includes("--format")));
+        assert.ok(commands.every((args) => !args.includes("logs")));
+    });
+
+    await t.test("Stack inspections share a five-command limit across clients", async () => {
+        for (let index = 0; index < 6; index++) {
+            const folder = path.join(stacksDir, "limit-" + index);
+            await mkdir(folder);
+            await writeFile(path.join(folder, "compose.yaml"), "services: {}\n");
+        }
+        const { config } = await new DashboardConfigStore(dataDir).load();
+        let active = 0;
+        let peak = 0;
+        const reader = new MobileStackReader(async () => {
+            active++;
+            peak = Math.max(peak, active);
+            await setTimeout(20);
+            active--;
+            return "[]";
+        });
+        const lists = await Promise.all([
+            reader.list(server, "nas.example", config),
+            reader.list(server, "nas.example", config),
+        ]);
+        assert.ok(lists.every((list) => list.length === 10));
+        assert.equal(peak, 5);
+    });
+
+    await t.test("Linux stats and notifications read, push and delete", async () => {
+        const stats = await request("/system/stats", { token });
+        assert.equal(stats.status, 200);
+        for (const field of ["cpuPercent", "memoryPercent"]) {
+            assert.ok(stats.json[field] >= 0 && stats.json[field] <= 100);
+            assert.equal(Math.round(stats.json[field] * 10) / 10, stats.json[field]);
+        }
+        assert.equal(stats.json.loadAvg.length, 3);
+        assert.ok(stats.json.cpuCores > 0);
+        assert.ok(stats.json.memoryTotalBytes >= stats.json.memoryUsedBytes);
+        assert.ok(Number.isInteger(stats.json.uptimeSeconds));
+        assert.ok(Number.isFinite(Date.parse(stats.json.timestamp)));
+
+        assert.deepEqual((await request("/notifications", { token })).json, { ok: true, unreadCount: 0, items: [] });
+        assert.equal((await request("/notifications", { token: notifyToken })).status, 401);
+        assert.equal((await request("/notifications/read", { method: "POST", token: notifyToken, body: { all: true } })).status, 401);
+        assert.equal((await request("/notifications/push", {
+            method: "POST", token: "incorrect", body: { title: "Rejected", body: "Rejected" },
+        })).status, 401);
+        assert.equal((await request("/notifications/push", { method: "POST", token, body: {} })).status, 400);
+        const first = await request("/notifications/push", {
+            method: "POST", token: notifyToken, body: {
+                sourceId: "scout", sourceName: "Scout", targetModuleId: "mediary_scout",
+                title: "Ready", body: "Film arrived", level: "success",
+            },
+        });
+        assert.equal(first.status, 201);
+        assert.equal(first.json.item.source, "scout");
+        assert.equal(first.json.item.moduleId, "mediary_scout");
+        assert.equal(first.json.item.read, false);
+        assert.equal((await request("/notifications/push", {
+            method: "POST", token, body: { title: "Linux", body: "CPU recovered" },
+        })).status, 201);
+        const small = await request("/notifications?limit=1", { token });
+        assert.equal(small.json.items.length, 1);
+        assert.equal(small.json.items[0].source, "system");
+        assert.equal(small.json.unreadCount, 2);
+        assert.equal((await request("/notifications?limit=0", { token })).status, 400);
+        const id = first.json.item.id;
+        assert.equal((await request("/notifications/read", { method: "POST", token, body: { ids: [id] } })).json.unreadCount, 1);
+        assert.equal((await request("/notifications/read", { method: "POST", token, body: { all: true } })).json.unreadCount, 0);
+        assert.equal((await request("/notifications/" + id, { method: "DELETE", token })).status, 200);
+        assert.equal((await request("/notifications/" + id, { method: "DELETE", token })).status, 404);
+        assert.equal((await new NotificationsStore(dataDir).list(50)).items.length, 1);
+    });
+
+    await t.test("2FA challenge, replay rejection, legacy Socket.IO tokens, disableAuth and revocation", async () => {
+        const secret = "12345678901234567890";
+        await R.exec("UPDATE user SET twofa_status = 1, twofa_secret = ? WHERE id = ?", [secret, userId]);
+        assert.deepEqual((await request("/auth/login", { method: "POST", body: login })).json, { ok: false, tokenRequired: true });
+        assert.equal((await request("/auth/login", { method: "POST", body: { ...login, token: "invalid" } })).status, 401);
+        const payload = { ...login, token: currentTotp(secret) };
+        const attempts = await Promise.all([
+            request("/auth/login", { method: "POST", body: payload }),
+            request("/auth/login", { method: "POST", body: payload }),
+        ]);
+        assert.deepEqual(attempts.map((result) => result.status).sort(), [200, 401]);
+        const otpToken = attempts.find((result) => result.status === 200).json.token;
+        const socket = io(base, { reconnection: false, timeout: 3000 });
+        try {
+            await once(socket, "connect");
+            assert.equal((await socket.timeout(3000).emitWithAck("loginByToken", otpToken)).ok, true);
+            assert.deepEqual(await socket.timeout(3000).emitWithAck("login", login), { tokenRequired: true });
+            assert.equal((await socket.timeout(3000).emitWithAck("login", payload)).msg, "authInvalidToken");
+            const nextCode = currentTotp(secret, Date.now() + 30000);
+            const socketLogin = await socket.timeout(3000).emitWithAck("login", { ...login, token: nextCode });
+            assert.equal(socketLogin.ok, true);
+            assert.equal((await request("/auth/me", { token: socketLogin.token })).status, 200);
+            assert.equal((await request("/auth/login", { method: "POST", body: { ...login, token: nextCode } })).status, 401);
+        } finally {
+            socket.close();
+        }
+        await R.exec("UPDATE user SET password = ? WHERE id = ?", [generatePasswordHash("NewTestPassword!"), userId]);
+        assert.equal((await request("/auth/me", { token: otpToken })).status, 401);
+        await Settings.set("disableAuth", true);
+        assert.equal((await request("/auth/me")).json.user.username, login.username);
+        assert.equal((await request("/notifications")).status, 200);
+        await Settings.set("disableAuth", false);
+        assert.equal((await request("/notifications")).status, 401);
+    });
+});
