@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { link, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import type { IncomingMessage, Server } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import path from "node:path";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
@@ -30,9 +30,9 @@ interface Message {
 }
 
 interface Subscription {
-    socket: WebSocket;
     topics: Set<string>;
-    alive: boolean;
+    send: (value: unknown) => void;
+    close: () => void;
     replayQueue?: Message[];
 }
 
@@ -57,6 +57,15 @@ function queryToken(value: string | null) {
     }
     // Accept a bare JWT and the base64url Authorization value used by ntfy clients.
     return value.includes(".") ? value : bearer(Buffer.from(value, "base64url").toString("utf8"));
+}
+
+function parseTopics(raw: string) {
+    const topics = raw.split(",");
+    return topics.length <= maxTopics && topics.every((topic) => topicPattern.test(topic)) ? new Set(topics) : null;
+}
+
+function requestToken(req: IncomingMessage, url: URL) {
+    return req.headers.authorization === undefined ? queryToken(url.searchParams.get("auth")) : bearer(req.headers.authorization);
 }
 
 function frame(item: Notice): Message {
@@ -138,6 +147,7 @@ export class NotificationChannel {
     });
 
     private readonly subscriptions = new Set<Subscription>();
+    private readonly websocketPeers = new Map<WebSocket, boolean>();
 
     constructor(private readonly dataDir: string, private readonly store: NotificationsStore) {}
 
@@ -192,6 +202,7 @@ export class NotificationChannel {
     async register(origin: URL, token: string) {
         const base = new URL("/ntfy", origin);
         const ws = new URL(`/ntfy/${defaultTopics.join(",")}/ws`, origin);
+        const sse = new URL(`/ntfy/${defaultTopics.join(",")}/sse`, origin);
         ws.protocol = base.protocol === "https:" ? "wss:" : "ws:";
         return {
             ok: true,
@@ -199,6 +210,7 @@ export class NotificationChannel {
             builtIn: true,
             ntfyUrl: base.toString(),
             wsUrl: ws.toString(),
+            sseUrl: sse.toString(),
             topics: defaultTopics,
             token,
             publishUrl: base.toString(),
@@ -216,12 +228,12 @@ export class NotificationChannel {
             }
             if (subscription.replayQueue) {
                 if (subscription.replayQueue.length >= replayLimit) {
-                    subscription.socket.terminate();
+                    subscription.close();
                 } else {
                     subscription.replayQueue.push(message);
                 }
             } else {
-                this.send(subscription.socket, message);
+                subscription.send(message);
             }
         }
         return { item,
@@ -243,14 +255,14 @@ export class NotificationChannel {
 
     attach(server: Server, authenticate: (token?: string) => Promise<boolean>) {
         const heartbeat = setInterval(() => {
-            for (const entry of this.subscriptions) {
-                if (!entry.alive || entry.socket.bufferedAmount > 256 * 1024) {
-                    entry.socket.terminate();
+            for (const [ socket, alive ] of this.websocketPeers) {
+                if (!alive || socket.bufferedAmount > 256 * 1024) {
+                    socket.terminate();
                     continue;
                 }
-                entry.alive = false;
-                entry.socket.ping();
-                this.send(entry.socket, {
+                this.websocketPeers.set(socket, false);
+                socket.ping();
+                this.send(socket, {
                     event: "keepalive",
                     time: Math.floor(Date.now() / 1000),
                 });
@@ -259,64 +271,114 @@ export class NotificationChannel {
         heartbeat.unref();
         server.once("close", () => {
             clearInterval(heartbeat);
-            for (const { socket } of this.subscriptions) {
-                socket.terminate();
+            for (const entry of this.subscriptions) {
+                entry.close();
             }
             this.sockets.close();
         });
         server.on("upgrade", (req, socket, head) => {
-            if (req.url?.startsWith("/socket.io/")) {
+            let url: URL;
+            try {
+                url = new URL(req.url ?? "/", "http://localhost");
+            } catch {
+                return;
+            }
+            const match = /^\/ntfy\/([^/]+)\/ws\/?$/.exec(url.pathname);
+            if (!match) {
                 return;
             }
             const timeout = setTimeout(() => socket.destroy(), 5000);
             const swallowError = () => socket.destroy();
             socket.once("error", swallowError);
-            void this.upgrade(req, socket, head, authenticate).catch(() => socket.destroy()).finally(() => {
+            void this.upgrade(req, socket, head, url, match[1], authenticate).catch(() => socket.destroy()).finally(() => {
                 clearTimeout(timeout);
                 socket.removeListener("error", swallowError);
             });
         });
     }
 
-    private async upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, verify: (token?: string) => Promise<boolean>) {
-        const url = new URL(req.url ?? "/", "http://localhost");
-        const match = /^\/ntfy\/([^/]+)\/ws\/?$/.exec(url.pathname);
-        if (!match) {
-            return socket.destroy();
-        }
-        const topics = match[1].split(",");
-        if (topics.length > maxTopics || topics.some((topic) => !topicPattern.test(topic))) {
+    private async upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, url: URL, rawTopics: string, verify: (token?: string) => Promise<boolean>) {
+        const topics = parseTopics(rawTopics);
+        if (!topics) {
             return socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         }
-        const token = req.headers.authorization === undefined ? queryToken(url.searchParams.get("auth")) : bearer(req.headers.authorization);
+        const token = requestToken(req, url);
         if (!token || !await verify(token)) {
             return socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         }
         if (socket.destroyed) {
             return;
         }
-        const since = url.searchParams.get("since");
         this.sockets.handleUpgrade(req, socket, head, (ws) => {
             const entry: Subscription = {
-                socket: ws,
-                topics: new Set(topics),
-                alive: true,
-                replayQueue: since ? [] : undefined,
+                topics,
+                send: (value) => this.send(ws, value),
+                close: () => ws.terminate(),
             };
-            this.subscriptions.add(entry);
-            ws.on("error", () => ws.terminate());
-            ws.on("close", () => this.subscriptions.delete(entry));
-            ws.on("pong", () => {
-                entry.alive = true;
+            this.websocketPeers.set(ws, true);
+            ws.on("error", entry.close);
+            ws.on("close", () => {
+                this.subscriptions.delete(entry);
+                this.websocketPeers.delete(ws);
             });
-            this.send(ws, {
-                event: "open",
-                time: Math.floor(Date.now() / 1000),
-            });
-            if (since) {
-                void this.replay(entry, since).catch(() => ws.terminate());
-            }
+            ws.on("pong", () => this.websocketPeers.set(ws, true));
+            this.subscribe(entry, url.searchParams.get("since"));
         });
+    }
+
+    async stream(req: IncomingMessage, res: ServerResponse, rawTopics: string, verify: (token?: string) => Promise<boolean>) {
+        const topics = parseTopics(rawTopics);
+        if (!topics) {
+            throw new ChannelError(400, "Invalid notification topic");
+        }
+        const url = new URL(req.url ?? "/", "http://localhost");
+        const token = requestToken(req, url);
+        if (!token || !await verify(token)) {
+            throw new ChannelError(401, "authInvalidToken");
+        }
+        if (res.destroyed) {
+            return;
+        }
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("X-Accel-Buffering", "no");
+        res.flushHeaders();
+        const write = (data: string) => {
+            if (res.destroyed || res.writableEnded) {
+                return;
+            }
+            if (res.writableLength > 256 * 1024) {
+                res.destroy();
+                return;
+            }
+            res.write(data);
+        };
+        const entry: Subscription = {
+            topics,
+            send: (value) => write(`data: ${JSON.stringify(value)}\n\n`),
+            close: () => res.destroy(),
+        };
+        const heartbeat = setInterval(() => write(": keepalive\n\n"), 25000);
+        heartbeat.unref();
+        res.once("close", () => {
+            clearInterval(heartbeat);
+            this.subscriptions.delete(entry);
+        });
+        this.subscribe(entry, url.searchParams.get("since"));
+    }
+
+    private subscribe(entry: Subscription, since: string | null) {
+        if (since) {
+            entry.replayQueue = [];
+        }
+        this.subscriptions.add(entry);
+        entry.send({
+            event: "open",
+            time: Math.floor(Date.now() / 1000),
+        });
+        if (since) {
+            void this.replay(entry, since).catch(entry.close);
+        }
     }
 
     private async replay(entry: Subscription, since: string) {
@@ -326,12 +388,12 @@ export class NotificationChannel {
         for (const item of items.slice(0, Math.max(offset, 0)).reverse()) {
             if (entry.topics.has(item.sourceId)) {
                 replayed.add(item.id);
-                this.send(entry.socket, frame(item));
+                entry.send(frame(item));
             }
         }
         for (const message of entry.replayQueue ?? []) {
             if (!replayed.has(message.id)) {
-                this.send(entry.socket, message);
+                entry.send(message);
             }
         }
         entry.replayQueue = undefined;
