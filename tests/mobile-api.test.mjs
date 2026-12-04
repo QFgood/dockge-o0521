@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { once } from "node:events";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
@@ -208,6 +208,17 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
         return { status: response.status, json, headers: response.headers };
     };
 
+    await t.test("public discovery exposes only the Dockge identity and listening port", async () => {
+        const discovered = await request("/discover");
+        assert.equal(discovered.status, 200);
+        assert.deepEqual(discovered.json, {
+            ok: true,
+            service: "dockge-o0521",
+            name: hostname(),
+            port: address.port,
+        });
+    });
+
     await t.test("existing Web SPA and dashboard Socket.IO smoke test", async () => {
         assert.equal(await (await fetch(base + "/")).text(), server.indexHTML);
         assert.equal(await (await fetch(base + "/compose/dashboard-demo")).text(), server.indexHTML);
@@ -406,7 +417,7 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
         assert.equal((await new NotificationsStore(dataDir).list(50)).items.length, 1);
     });
 
-    await t.test("built-in ntfy shares the HTTP port, authenticates and broadcasts persisted messages", async () => {
+    await t.test("built-in ntfy shares the HTTP port, authenticates and broadcasts persisted messages", async (testContext) => {
         const baseWs = base.replace("http:", "ws:");
         const register = await request("/notifications/channel/register", { method: "POST", token });
         assert.equal(register.status, 200);
@@ -442,6 +453,44 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
         await rejected(notifyToken);
         await rejected("invalid-jwt");
 
+        assert.equal(new URL(register.json.sseUrl).pathname, "/ntfy/dockdesk,mediary-scout,system/sse");
+        const rejectedSse = await fetch(register.json.sseUrl, {
+            headers: { Authorization: "Bearer " + notifyToken },
+        });
+        assert.equal(rejectedSse.status, 401);
+        const abortSse = new AbortController();
+        testContext.after(() => abortSse.abort());
+        const sseMessages = [];
+        const sse = await fetch(register.json.sseUrl + "?auth=" + encodeURIComponent(token), {
+            signal: abortSse.signal,
+        });
+        assert.equal(sse.status, 200);
+        assert.match(sse.headers.get("content-type"), /^text\/event-stream/);
+        const reading = (async () => {
+            let pending = "";
+            for await (const chunk of sse.body.pipeThrough(new TextDecoderStream())) {
+                pending += chunk;
+                const events = pending.split("\n\n");
+                pending = events.pop();
+                for (const event of events) {
+                    if (event.startsWith("data: ")) sseMessages.push(JSON.parse(event.slice(6)));
+                }
+            }
+        })().catch((error) => {
+            if (!abortSse.signal.aborted) throw error;
+        });
+
+        const socketIo = io(base, {
+            transports: ["websocket"],
+            reconnection: false,
+        });
+        testContext.after(() => socketIo.close());
+        await Promise.race([
+            once(socketIo, "connect"),
+            once(socketIo, "connect_error").then(([error]) => { throw error; }),
+            setTimeout(5000, null, { ref: false }).then(() => { throw new Error("Socket.IO timeout"); }),
+        ]);
+
         const first = await connect(register.json.wsUrl, { Authorization: "Bearer " + token });
         const filtered = await connect(baseWs + "/ntfy/system/ws?auth=" + encodeURIComponent(token));
         try {
@@ -468,6 +517,9 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
             assert.equal(reply.status, 200);
             assert.equal(reply.json.historyStored, true);
             assert.equal((await nextMessage(first.messages, reply.json.messageId)).title, "DockDesk 通知通道已就绪");
+            assert.deepEqual(await nextMessage(sseMessages, payload.id), payload);
+            assert.equal((await nextMessage(sseMessages, reply.json.messageId)).title, "DockDesk 通知通道已就绪");
+            assert.equal(socketIo.connected, true);
             const resumed = await connect(baseWs + "/ntfy/dockdesk,mediary-scout/ws?since=" + payload.id,
                 { Authorization: "Bearer " + token });
             try {
@@ -493,6 +545,9 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
         } finally {
             first.socket.terminate();
             filtered.socket.terminate();
+            socketIo.close();
+            abortSse.abort();
+            await reading;
         }
     });
 

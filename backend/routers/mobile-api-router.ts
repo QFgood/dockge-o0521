@@ -1,4 +1,5 @@
 import express, { type ErrorRequestHandler, type Express, type NextFunction, type Request, type RequestHandler, type Response, type Router as ExpressRouter } from "express";
+import { hostname as osHostname } from "node:os";
 import jwt from "jsonwebtoken";
 import { R } from "redbean-node";
 import { DashboardConfigStore } from "../dashboard/config";
@@ -160,7 +161,11 @@ export class MobileApiRouter extends Router {
         const notifications = new NotificationsStore(server.config.dataDir);
         const stacks = new MobileStackReader();
         const channel = new NotificationChannel(server.config.dataDir, notifications);
-        channel.attach(server.httpServer, async (token) => Boolean(await mobileUser(server, token)));
+        const verifyChannel = async (token?: string) => Boolean(await mobileUser(server, token));
+        channel.attach(server.httpServer, verifyChannel);
+        router.get("/ntfy/:topics/sse", asyncRoute(async (req, res) => {
+            await channel.stream(req, res, req.params.topics, verifyChannel);
+        }));
         const protectChannel = authorize(server, undefined, true);
 
         const publish = asyncRoute(async (req, res) => {
@@ -228,6 +233,16 @@ export class MobileApiRouter extends Router {
                 user: publicUser(user),
             });
         }));
+
+        api.get("/discover", (_req, res) => {
+            const address = server.httpServer.address();
+            res.json({
+                ok: true,
+                service: "dockge-o0521",
+                name: osHostname(),
+                port: typeof address === "object" && address ? address.port : server.config.port,
+            });
+        });
 
         api.get("/auth/me", protect, asyncRoute(async (req, res) => {
             res.json({
