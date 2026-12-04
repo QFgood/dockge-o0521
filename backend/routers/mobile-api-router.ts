@@ -2,6 +2,7 @@ import express, { type ErrorRequestHandler, type Express, type NextFunction, typ
 import { hostname as osHostname } from "node:os";
 import jwt from "jsonwebtoken";
 import { R } from "redbean-node";
+import { AppUpdateError, AppUpdateService } from "../app-update";
 import { DashboardConfigStore } from "../dashboard/config";
 import type { DockgeServer } from "../dockge-server";
 import { consumeLoginTotp } from "../login-totp";
@@ -132,10 +133,13 @@ function mobileNotice(item: Notice) {
 }
 
 const onError: ErrorRequestHandler = (error, req, res, next) => {
+    if (res.destroyed) {
+        return;
+    }
     if (res.headersSent) {
         return next(error);
     }
-    if (error instanceof ChannelError) {
+    if (error instanceof ChannelError || error instanceof AppUpdateError) {
         return fail(res, error.status, error.message);
     }
     if (error instanceof BadRequest) {
@@ -152,6 +156,10 @@ const onError: ErrorRequestHandler = (error, req, res, next) => {
 };
 
 export class MobileApiRouter extends Router {
+    constructor(private readonly appUpdates = (dataDir: string) => new AppUpdateService(dataDir)) {
+        super();
+    }
+
     create(_app: Express, server: DockgeServer): ExpressRouter {
         const router = express.Router();
         const api = express.Router();
@@ -198,6 +206,22 @@ export class MobileApiRouter extends Router {
             }
             next();
         });
+
+        const updates = this.appUpdates(server.config.dataDir);
+        api.get("/app-update/latest", protectChannel, asyncRoute(async (req, res) => {
+            res.json(await updates.latest(req.query.force === "1"));
+        }));
+
+        api.get("/app-update/download", asyncRoute(async (req, res) => {
+            res.setHeader("Referrer-Policy", "no-referrer");
+            const header = req.get("Authorization");
+            const token = header === undefined && typeof req.query.token === "string"
+                ? req.query.token : bearer(header);
+            if (!await mobileUser(server, token)) {
+                return fail(res, 401, "authInvalidToken");
+            }
+            await updates.download(req.query.tag, req.query.asset, res);
+        }));
 
         api.post("/auth/login", parseJson, asyncRoute(async (req, res) => {
             const { username, password, token } = req.body ?? {};

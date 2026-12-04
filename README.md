@@ -282,3 +282,15 @@ Dockge 在现有 Web 端口（默认 `5001`）提供通知历史和实时订阅�
 - `POST /ntfy/:topic` 支持纯文本、JSON、`Title`、`Priority` 和 `Tags`，使用发布凭证或 Dockge JWT。
 - `/ntfy/:topics/ws` 支持逗号分隔的 Topic、Bearer JWT 或 `?auth=<JWT>`。客户端优先通过请求头传 JWT，可避免把凭证写进代理访问日志。
 - `POST /api/notifications/channel/test` 使用 Dockge JWT，同时写入历史并向在线设备广播。
+
+
+### DockDesk APK 更新中转
+
+在 Dockge 容器的环境变量里设置 `DOCKGE_OUTBOUND_PROXY`，例如
+`socks5h://192.168.9.1:7890` 或 `http://192.168.9.1:7890`。
+留空时依次使用 `ALL_PROXY`、`HTTPS_PROXY`、`HTTP_PROXY`。没有代理配置时，Dockge 直连 GitHub。
+`socks5://` 和 `socks5h://` 都通过代理解析 GitHub 域名，代理地址可包含用户名和密码。
+`DOCKDESK_GITHUB_REPO` 默认为 `QFgood/dead`，可指定另一个公开的 GitHub Releases 仓库。
+
+已登录的 DockDesk 优先使用 NAS 中转。Dockge 缓存版本元数据 5 分钟，完整 APK 保存到持久化数据目录的
+`apk-cache/<tag>/`，保留最近两个已缓存版本。更新接口使用 Dockge JWT。
