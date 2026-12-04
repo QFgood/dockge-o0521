@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { once } from "node:events";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { hostname, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
@@ -13,6 +13,7 @@ import { promisify } from "node:util";
 import jwt from "jsonwebtoken";
 import { R } from "redbean-node";
 import { io } from "socket.io-client";
+import { WebSocket } from "ws";
 import { Database } from "../backend/database.ts";
 import { DashboardConfigStore } from "../backend/dashboard/config.ts";
 import { DockgeServer } from "../backend/dockge-server.ts";
@@ -98,89 +99,27 @@ test("notification writes serialize, survive reopen, retain 200 and preserve cor
     assert.equal(await readFile(file, "utf8"), "{broken");
 });
 
-test("ntfy registration uses runtime ports, scoped tokens and a witnessed callback", async (t) => {
+test("the built-in publisher keeps the same generated token across instances", async (t) => {
     const dir = await mkdtemp(path.join(tmpdir(), "dockge-channel-test-"));
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    const snapshot = { ...process.env };
-    for (const key of ["DOCKGE_NOTIFY_TOKEN", "DOCKGE_NTFY_ADMIN_USER", "DOCKGE_NTFY_ADMIN_PASS",
-        "DOCKGE_NTFY_INTERNAL_URL", "DOCKGE_NTFY_CALLBACK_URL", "DOCKGE_NTFY_PUBLISH_URL"]) delete process.env[key];
-    t.after(() => {
-        for (const key of Object.keys(snapshot)) process.env[key] = snapshot[key];
+    const old = process.env.DOCKGE_NOTIFY_TOKEN;
+    delete process.env.DOCKGE_NOTIFY_TOKEN;
+    t.after(async () => {
+        if (old === undefined) delete process.env.DOCKGE_NOTIFY_TOKEN; else process.env.DOCKGE_NOTIFY_TOKEN = old;
+        await rm(dir, { recursive: true, force: true });
     });
-    await mkdir(path.join(dir, "ntfy-stack"));
-    await writeFile(path.join(dir, "ntfy-stack", ".admin-password"), "fixture-admin\n");
-    const own = {
-        Name: "/dockge",
-        Config: { Hostname: hostname(), Labels: { "com.docker.compose.service": "dockge" } },
-        State: { Status: "running" },
-        NetworkSettings: { Networks: { local: { IPAddress: "172.21.0.5" } } },
-    };
-    const ntfy = {
-        Name: "/ntfy",
-        Config: { Labels: { "com.docker.compose.service": "ntfy", "com.docker.compose.project": "ntfy-stack" } },
-        State: { Status: "running" },
-        NetworkSettings: { Networks: { local: { IPAddress: "172.21.0.6" } },
-            Ports: { "80/tcp": [{ HostIp: "0.0.0.0", HostPort: "17890" }] } },
-    };
-    const docker = async ([command]) => command === "ps"
-        ? "abcdef123456\n123456abcdef\n" : JSON.stringify([own, ntfy]);
-    const users = new Map();
-    const issued = new Map();
-    const acl = new Map();
-    let forward;
-    let issuedCount = 0;
     const store = new NotificationsStore(dir);
-    const request = async (url, options) => {
-        assert.equal(url.origin, "http://172.21.0.6");
-        const body = options.body && JSON.parse(options.body);
-        if (url.pathname === "/") {
-            assert.equal(options.headers.Authorization, "Bearer fixture-token-3");
-            assert.equal(body.topic, "dockdesk");
-            assert.equal(body.title, "DockDesk 通知通道已就绪");
-            assert.equal(await channel.accepts(forward.forwardToken), true);
-            await store.push({ sourceId: body.topic, title: body.title, body: body.message, level: "info" });
-            return Response.json({ id: "live-id" });
-        }
-        assert.equal(options.headers.Authorization, "Basic " + Buffer.from("admin:fixture-admin").toString("base64"));
-        if (url.pathname === "/v1/dockge/config") {
-            assert.deepEqual(body.forwardTopics, []);
-            assert.equal(body.forwardUrl, "http://172.21.0.5:5001/api/notifications/push");
-            forward = body;
-        } else if (url.pathname === "/v1/users" && options.method === "GET") {
-            return Response.json([...users.values()]);
-        } else if (url.pathname === "/v1/users" && options.method === "POST") {
-            users.set(body.username, { username: body.username, role: "user" });
-        } else if (url.pathname === "/v1/users/access") {
-            acl.set(body.username + ":" + body.topic, body.permission);
-        } else if (url.pathname === "/v1/users/tokens" && options.method === "GET") {
-            return Response.json(issued.get(url.searchParams.get("username")) ?? []);
-        } else if (url.pathname === "/v1/users/tokens" && options.method === "POST") {
-            const token = { token: "fixture-token-" + ++issuedCount, label: body.label, expires: body.expires };
-            issued.set(body.username, [token]);
-            return Response.json(token);
-        } else {
-            assert.fail("Unexpected ntfy request " + url);
-        }
-        return Response.json({ success: true });
-    };
-    const config = { dataDir: dir, stacksDir: dir, port: 5001 };
-    const channel = new NotificationChannel(config, docker, request);
-    const [first, concurrent] = await Promise.all([channel.register("nas.local"), channel.register("nas.local")]);
-    assert.deepEqual(first, concurrent);
-    assert.equal(first.ntfyUrl, "http://nas.local:17890");
-    assert.equal(first.wsUrl, "ws://nas.local:17890/dockdesk,mediary-scout,system/ws");
-    assert.equal(first.token, "fixture-token-1");
-    assert.equal(first.publishToken, "fixture-token-2");
-    assert.equal(first.forwardConfigured, true);
-    assert.equal(await channel.accepts("other"), false);
-    for (const file of ["notify-token", "ntfy-client-token.json"]) {
-        assert.equal((await stat(path.join(dir, file))).mode & 0o777, 0o600);
-    }
-    const opened = new NotificationChannel(config, docker, request);
-    assert.deepEqual(await opened.register("nas.local"), first);
-    assert.equal(issuedCount, 3);
-    assert.equal(acl.size, 8);
-    assert.deepEqual(await opened.test(store), { ok: true, published: true, historyStored: true, messageId: "live-id" });
+    const origin = new URL("https://nas.local:8443");
+    const channel = new NotificationChannel(dir, store);
+    const [first, second] = await Promise.all([channel.register(origin, "jwt"), channel.register(origin, "jwt")]);
+    assert.deepEqual(first, second);
+    assert.equal(first.ntfyUrl, "https://nas.local:8443/ntfy");
+    assert.equal(first.token, "jwt");
+    assert.equal(first.wsUrl, "wss://nas.local:8443/ntfy/dockdesk,mediary-scout,system/ws");
+    assert.equal(first.publishToken.length, 64);
+    assert.equal((await stat(path.join(dir, "notify-token"))).mode & 0o777, 0o600);
+    const reopened = new NotificationChannel(dir, store);
+    assert.equal(await reopened.accepts(first.publishToken), true);
+    assert.equal(await reopened.accepts("unrecognized"), false);
 });
 
 test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeout: 60000 }, async (t) => {
@@ -465,6 +404,96 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
         assert.equal((await request("/notifications/" + id, { method: "DELETE", token })).status, 200);
         assert.equal((await request("/notifications/" + id, { method: "DELETE", token })).status, 404);
         assert.equal((await new NotificationsStore(dataDir).list(50)).items.length, 1);
+    });
+
+    await t.test("built-in ntfy shares the HTTP port, authenticates and broadcasts persisted messages", async () => {
+        const baseWs = base.replace("http:", "ws:");
+        const register = await request("/notifications/channel/register", { method: "POST", token });
+        assert.equal(register.status, 200);
+        assert.equal(register.json.builtIn, true);
+        assert.equal(register.json.token, token);
+        assert.equal(register.json.ntfyUrl, base + "/ntfy");
+        assert.equal(register.json.publishToken, notifyToken);
+        assert.deepEqual(register.json.topics, ["dockdesk", "mediary-scout", "system"]);
+
+        async function connect(url, headers) {
+            const socket = new WebSocket(url, { headers, handshakeTimeout: 5000 });
+            const messages = [];
+            socket.on("message", (raw) => messages.push(JSON.parse(raw.toString())));
+            await once(socket, "open");
+            return { socket, messages };
+        }
+        async function nextMessage(messages, id) {
+            for (let i = 0; i < 50; i++) {
+                const message = messages.find((event) => event.event === "message" && event.id === id);
+                if (message) return message;
+                await setTimeout(20);
+            }
+            assert.fail("missing message " + id);
+        }
+        async function rejected(token) {
+            const socket = new WebSocket(baseWs + "/ntfy/dockdesk/ws", {
+                headers: token ? { Authorization: "Bearer " + token } : undefined,
+                handshakeTimeout: 5000,
+            });
+            await assert.rejects(once(socket, "open"), /401/);
+        }
+        await rejected();
+        await rejected(notifyToken);
+        await rejected("invalid-jwt");
+
+        const first = await connect(register.json.wsUrl, { Authorization: "Bearer " + token });
+        const filtered = await connect(baseWs + "/ntfy/system/ws?auth=" + encodeURIComponent(token));
+        try {
+            assert.equal((await fetch(base + "/ntfy/mediary-scout", { method: "POST", body: "anonymous" })).status, 401);
+            const published = await fetch(base + "/ntfy/mediary-scout", {
+                method: "POST",
+                headers: {
+                    Authorization: "Bearer " + notifyToken,
+                    Title: "=?UTF-8?B?" + Buffer.from("巡影上新").toString("base64") + "?=",
+                    Priority: "high",
+                    Tags: "movie,up",
+                },
+                body: "新剧已上架",
+            });
+            assert.equal(published.status, 200);
+            const payload = await published.json();
+            assert.deepEqual(await nextMessage(first.messages, payload.id), payload);
+            assert.equal(payload.title, "巡影上新");
+            assert.equal(payload.priority, 4);
+            assert.deepEqual(payload.tags, ["movie", "up"]);
+            assert.ok(!filtered.messages.some((message) => message.id === payload.id));
+
+            const reply = await request("/notifications/channel/test", { method: "POST", token });
+            assert.equal(reply.status, 200);
+            assert.equal(reply.json.historyStored, true);
+            assert.equal((await nextMessage(first.messages, reply.json.messageId)).title, "DockDesk 通知通道已就绪");
+            const resumed = await connect(baseWs + "/ntfy/dockdesk,mediary-scout/ws?since=" + payload.id,
+                { Authorization: "Bearer " + token });
+            try {
+                await nextMessage(resumed.messages, reply.json.messageId);
+                assert.ok(!resumed.messages.some((message) => message.id === payload.id));
+            } finally {
+                resumed.socket.terminate();
+            }
+
+            const jsonPost = await fetch(base + "/ntfy/system", {
+                method: "POST",
+                headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+                body: JSON.stringify({ title: "System test", message: "JSON path", priority: 5 }),
+            });
+            assert.equal(jsonPost.status, 200);
+            const jsonPayload = await jsonPost.json();
+            assert.equal((await nextMessage(filtered.messages, jsonPayload.id)).priority, 5);
+            const history = await request("/notifications", { token });
+            const saved = history.json.items.find((item) => item.id === payload.id);
+            assert.equal(saved.sourceName, "巡影 Scout");
+            assert.equal(saved.targetModuleId, "mediary_scout");
+            assert.equal(saved.level, "warning");
+        } finally {
+            first.socket.terminate();
+            filtered.socket.terminate();
+        }
     });
 
     await t.test("2FA challenge, replay rejection, legacy Socket.IO tokens, disableAuth and revocation", async () => {

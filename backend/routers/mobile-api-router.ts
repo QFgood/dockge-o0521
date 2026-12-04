@@ -7,7 +7,7 @@ import { consumeLoginTotp } from "../login-totp";
 import { log } from "../log";
 import { isLocalAddress, MobileStackReader } from "../mobile-stacks";
 import { User } from "../models/user";
-import { ChannelError, NotificationChannel } from "../notifications/channel";
+import { bearer, ChannelError, NotificationChannel, ntfyInput } from "../notifications/channel";
 import { NotificationsStore, type Notice, type NoticeInput } from "../notifications/store";
 import { shake256, SHAKE256_LENGTH, verifyPassword } from "../password-hash";
 import { loginRateLimiter } from "../rate-limiter";
@@ -37,12 +37,25 @@ function publicUser(user?: User | null) {
     } : null;
 }
 
-function bearer(req: Request) {
-    return /^Bearer ([^\s]+)$/i.exec(req.get("Authorization") ?? "")?.[1];
-}
-
 async function activeUser(username: string): Promise<User | null> {
     return await R.findOne("user", " username = ? AND active = 1 ", [ username ]) as User | null;
+}
+
+async function mobileUser(server: DockgeServer, token?: string) {
+    if (!token || !server.jwtSecret) {
+        return null;
+    }
+    let decoded;
+    try {
+        decoded = jwt.verify(token, server.jwtSecret, { algorithms: [ "HS256" ] });
+    } catch {
+        return null;
+    }
+    if (typeof decoded !== "object" || decoded === null || typeof decoded.username !== "string" || typeof decoded.h !== "string") {
+        return null;
+    }
+    const user = await activeUser(decoded.username);
+    return user && decoded.h === shake256(user.password, SHAKE256_LENGTH) ? user : null;
 }
 
 function authorize(server: DockgeServer, channel?: NotificationChannel, requireJwt = false): RequestHandler {
@@ -50,30 +63,30 @@ function authorize(server: DockgeServer, channel?: NotificationChannel, requireJ
         if (!requireJwt && await Settings.get("disableAuth")) {
             return next();
         }
-        const token = bearer(req);
+        const token = bearer(req.get("Authorization"));
+        const user = await mobileUser(server, token);
+        if (user) {
+            res.locals.mobileUser = user;
+            return next();
+        }
         if (channel && await channel.accepts(token)) {
             return next();
         }
-        if (!token || !server.jwtSecret) {
-            return fail(res, 401, "authInvalidToken");
-        }
-
-        let decoded;
-        try {
-            decoded = jwt.verify(token, server.jwtSecret, { algorithms: [ "HS256" ] });
-        } catch {
-            return fail(res, 401, "authInvalidToken");
-        }
-        if (typeof decoded !== "object" || decoded === null || typeof decoded.username !== "string" || typeof decoded.h !== "string") {
-            return fail(res, 401, "authInvalidToken");
-        }
-        const user = await activeUser(decoded.username);
-        if (!user || decoded.h !== shake256(user.password, SHAKE256_LENGTH)) {
-            return fail(res, 401, "authInvalidToken");
-        }
-        res.locals.mobileUser = user;
-        next();
+        fail(res, 401, "authInvalidToken");
     });
+}
+
+function requestOrigin(req: Request) {
+    let origin: URL;
+    try {
+        origin = new URL(`${req.protocol}://${req.get("host") ?? ""}`);
+    } catch {
+        throw new BadRequest("Invalid request host");
+    }
+    if (origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash) {
+        throw new BadRequest("Invalid request host");
+    }
+    return origin;
 }
 
 async function primaryHostname(req: Request): Promise<string> {
@@ -146,8 +159,25 @@ export class MobileApiRouter extends Router {
         const dashboard = new DashboardConfigStore(server.config.dataDir);
         const notifications = new NotificationsStore(server.config.dataDir);
         const stacks = new MobileStackReader();
-        const channel = new NotificationChannel(server.config);
+        const channel = new NotificationChannel(server.config.dataDir, notifications);
+        channel.attach(server.httpServer, async (token) => Boolean(await mobileUser(server, token)));
         const protectChannel = authorize(server, undefined, true);
+
+        const publish = asyncRoute(async (req, res) => {
+            const token = bearer(req.get("Authorization"));
+            if (!await mobileUser(server, token) && !await channel.accepts(token)) {
+                return fail(res, 401, "authInvalidToken");
+            }
+            const { message } = await channel.publish(ntfyInput(req.params.topic, req.body, {
+                title: req.get("Title") ?? req.get("X-Title"),
+                priority: req.get("Priority") ?? req.get("X-Priority"),
+                tags: req.get("Tags") ?? req.get("X-Tags"),
+            }));
+            res.json(message);
+        });
+        router.post("/ntfy/:topic", express.json({ limit: "32kb" }),
+            express.text({ type: () => true,
+                limit: "32kb" }), publish);
 
         router.use("/api", api);
         api.use((req, res, next) => {
@@ -257,15 +287,15 @@ export class MobileApiRouter extends Router {
 
         api.post("/notifications/channel/register", protectChannel, asyncRoute(async (req, res) => {
             res.setHeader("Cache-Control", "no-store");
-            res.json(await channel.register(req.hostname));
+            res.json(await channel.register(requestOrigin(req), bearer(req.get("Authorization"))!));
         }));
 
         api.post("/notifications/channel/test", protectChannel, asyncRoute(async (_req, res) => {
-            res.json(await channel.test(notifications));
+            res.json(await channel.test());
         }));
 
         api.post("/notifications/push", authorize(server, channel), parseJson, asyncRoute(async (req, res) => {
-            const item = await notifications.push(noticeInput(req.body));
+            const { item } = await channel.publish(noticeInput(req.body));
             res.status(201).json({
                 ok: true,
                 item: mobileNotice(item),
@@ -280,7 +310,7 @@ export class MobileApiRouter extends Router {
         }));
 
         api.use((_req, res) => fail(res, 404, "API endpoint not found"));
-        api.use(onError);
+        router.use(onError);
         return router;
     }
 }

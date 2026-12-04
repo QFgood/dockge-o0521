@@ -17,7 +17,7 @@ type Container = { service: string; name: string; state: string; health: string;
 
 const execute = promisify(execFile);
 
-export async function runDocker(args: string[], cwd?: string): Promise<string> {
+async function runDocker(args: string[], cwd?: string): Promise<string> {
     const { stdout } = await execute("docker", args, {
         cwd,
         encoding: "utf8",
@@ -27,7 +27,7 @@ export async function runDocker(args: string[], cwd?: string): Promise<string> {
     return stdout;
 }
 
-export function object(value: unknown): Record<string, unknown> {
+function object(value: unknown): Record<string, unknown> {
     return value !== null && typeof value === "object" && !Array.isArray(value)
         ? value as Record<string, unknown>
         : {};
@@ -139,7 +139,7 @@ export function isLocalAddress(host: string): boolean {
     return [ "localhost", "127.0.0.1", "0.0.0.0", "::1", "::" ].includes(host.toLowerCase().replace(/^\[|\]$|\.$/g, ""));
 }
 
-export function accessHostname(hostname: string): string {
+function accessHostname(hostname: string): string {
     return hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
 }
 
