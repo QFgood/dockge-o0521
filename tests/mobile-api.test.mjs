@@ -1,4 +1,4 @@
-import { get as httpGet } from "node:http";
+import { createServer, get as httpGet } from "node:http";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
@@ -7,13 +7,18 @@ import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { Readable } from "node:stream";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import express from "express";
 import jwt from "jsonwebtoken";
 import { R } from "redbean-node";
 import { io } from "socket.io-client";
 import { WebSocket } from "ws";
+import { AppUpdateService } from "../backend/app-update.ts";
+import { outboundHttpsAgent, outboundProxyURL } from "../backend/outbound-proxy.ts";
+import { MobileApiRouter } from "../backend/routers/mobile-api-router.ts";
 import { Database } from "../backend/database.ts";
 import { DashboardConfigStore } from "../backend/dashboard/config.ts";
 import { DockgeServer } from "../backend/dockge-server.ts";
@@ -35,6 +40,27 @@ function currentTotp(secret, now = Date.now()) {
     const offset = hash.at(-1) & 0xf;
     return String((hash.readUInt32BE(offset) & 0x7fffffff) % 1000000).padStart(6, "0");
 }
+
+test("outbound proxy priority and remote SOCKS DNS", () => {
+    const http = outboundProxyURL({ HTTP_PROXY: "http://router:7890" });
+    assert.equal(http.protocol, "http:");
+    assert.equal(outboundHttpsAgent(http).constructor.name, "HttpsProxyAgent");
+    for (const scheme of ["socks5", "socks5h"]) {
+        const url = outboundProxyURL({
+            DOCKGE_OUTBOUND_PROXY: `${scheme}://user:p%40ss@nas:7891`,
+            ALL_PROXY: "http://ignored:7890",
+            HTTPS_PROXY: "https://ignored:7890",
+        });
+        assert.equal(url.protocol, "socks5h:");
+        assert.equal(url.username, "user");
+        assert.equal(decodeURIComponent(url.password), "p@ss");
+        assert.equal(outboundHttpsAgent(url).shouldLookup, false);
+    }
+    assert.equal(outboundProxyURL({ ALL_PROXY: "socks5h://nas:7891", HTTPS_PROXY: "http://ignored" }).hostname, "nas");
+    assert.equal(outboundProxyURL({ HTTPS_PROXY: "https://nas", HTTP_PROXY: "http://ignored" }).protocol, "https:");
+    assert.equal(outboundProxyURL({}), undefined);
+    assert.throws(() => outboundProxyURL({ HTTP_PROXY: "ftp://bad.invalid" }), /Invalid Dockge outbound proxy/);
+});
 
 test("CPU deltas, Linux available memory, and the legacy TOTP secret format", () => {
     const cpu = (user, idle) => ({ model: "fixture", speed: 1, times: { user, idle, nice: 0, sys: 0, irq: 0 } });
@@ -275,6 +301,126 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
         });
         assert.equal(badJson.status, 400);
         assert.equal((await badJson.json()).ok, false);
+    });
+
+    await t.test("authenticated APK relay streams redirects and retains two completed releases", async () => {
+        const app = express();
+        const listener = createServer(app);
+        const fixture = { config: server.config, httpServer: listener, jwtSecret: server.jwtSecret };
+        const apk = Buffer.from("PK fixture APK payload");
+        let latest = "v0.1.11";
+        const requests = [];
+        const response = (statusCode, headers = {}, chunks = []) =>
+            Object.assign(Readable.from(chunks), { statusCode, headers });
+        const upstream = async (url, signal) => {
+            requests.push(url.href);
+            if (url.hostname === "api.github.com") {
+                const tag = url.pathname.endsWith("/latest") ? latest : url.pathname.split("/").at(-1);
+                const assets = ["arm64-v8a", "universal"].map((suffix) => {
+                    const name = `DockDesk-${tag}-${suffix}.apk`;
+                    return { name, size: apk.length,
+                        browser_download_url: `https://github.com/QFgood/dead/releases/download/${tag}/${name}` };
+                });
+                return response(200, {}, [Buffer.from(JSON.stringify({
+                    tag_name: tag, body: "Update notes", published_at: "2026-12-04T00:00:00Z",
+                    assets: [...assets, { name: "SHA256SUMS.txt" }],
+                }))]);
+            }
+            if (url.hostname === "github.com") {
+                const tag = url.pathname.split("/").at(-2);
+                return response(302, { location: `https://release-assets.githubusercontent.com/${tag}` });
+            }
+            async function* body() {
+                yield apk.subarray(0, 4);
+                if (url.pathname.endsWith("/v0.1.14")) {
+                    await new Promise((resolve) => {
+                        if (signal.aborted) return resolve();
+                        signal.addEventListener("abort", resolve, { once: true });
+                    });
+                    return;
+                }
+                await setTimeout(10);
+                yield apk.subarray(4);
+            }
+            return response(200, { "content-length": String(apk.length) }, body());
+        };
+        app.use(new MobileApiRouter((dir) => new AppUpdateService(dir, upstream, "QFgood/dead")).create(app, fixture));
+        listener.listen(0, "127.0.0.1");
+        await once(listener, "listening");
+        const origin = "http://127.0.0.1:" + listener.address().port;
+        const auth = { Authorization: "Bearer " + token };
+        const latestURL = origin + "/api/app-update/latest";
+        try {
+            assert.equal((await fetch(latestURL)).status, 401);
+            assert.equal((await fetch(origin + "/api/app-update/download?tag=v0.1.11")).status, 401);
+            assert.equal((await fetch(origin + "/api/app-update/download?tag=../secret", { headers: auth })).status, 400);
+            const release = await (await fetch(latestURL, { headers: auth })).json();
+            assert.deepEqual({
+                ok: release.ok, tagName: release.tagName, version: release.version,
+                releaseNotes: release.releaseNotes, publishedAt: release.publishedAt,
+                assetName: release.assetName, assetSize: release.assetSize,
+                downloadPath: release.downloadPath, directDownloadUrl: release.directDownloadUrl,
+                cached: release.cached, proxyEnabled: release.proxyEnabled,
+            }, {
+                ok: true, tagName: latest, version: "0.1.11", releaseNotes: "Update notes",
+                publishedAt: "2026-12-04T00:00:00Z", assetName: "DockDesk-v0.1.11-universal.apk",
+                assetSize: apk.length, downloadPath: "/api/app-update/download?tag=v0.1.11",
+                directDownloadUrl: "https://github.com/QFgood/dead/releases/download/v0.1.11/DockDesk-v0.1.11-universal.apk",
+                cached: false, proxyEnabled: false,
+            });
+            assert.equal(release.assets.length, 2);
+            assert.equal((await (await fetch(latestURL, { headers: auth })).json()).cached, false);
+            assert.equal(requests.length, 1);
+
+            const first = await fetch(origin + release.downloadPath, { headers: auth });
+            assert.equal(first.status, 200);
+            assert.equal(first.headers.get("content-type"), "application/vnd.android.package-archive");
+            assert.equal(Number(first.headers.get("content-length")), apk.length);
+            assert.equal(first.headers.get("x-dockdesk-apk-cache"), "MISS");
+            assert.deepEqual(Buffer.from(await first.arrayBuffer()), apk);
+            const hit = await fetch(origin + release.downloadPath + "&token=" + encodeURIComponent(token));
+            assert.equal(hit.headers.get("x-dockdesk-apk-cache"), "HIT");
+            assert.deepEqual(Buffer.from(await hit.arrayBuffer()), apk);
+            assert.equal(requests.length, 3);
+
+            for (const newer of ["v0.1.12", "v0.1.13"]) {
+                latest = newer;
+                const data = await (await fetch(latestURL + "?force=1", { headers: auth })).json();
+                assert.equal(data.tagName, newer);
+                const fresh = await fetch(origin + data.downloadPath, { headers: auth });
+                assert.deepEqual(Buffer.from(await fresh.arrayBuffer()), apk);
+            }
+            const cachePath = path.join(dataDir, "apk-cache");
+            let tags;
+            for (let attempt = 0; attempt < 30; attempt++) {
+                tags = (await readdir(cachePath)).sort();
+                if (tags.length === 2 && tags[0] === "v0.1.12") break;
+                await setTimeout(10);
+            }
+            assert.deepEqual(tags, ["v0.1.12", "v0.1.13"]);
+
+            latest = "v0.1.14";
+            const interrupted = await (await fetch(latestURL + "?force=1", { headers: auth })).json();
+            const cancel = new AbortController();
+            try {
+                const partial = await fetch(origin + interrupted.downloadPath, { headers: auth, signal: cancel.signal });
+                const reader = partial.body.getReader();
+                assert.deepEqual(Buffer.from((await reader.read()).value), apk.subarray(0, 4));
+            } finally {
+                cancel.abort();
+            }
+            const incompletePath = path.join(cachePath, latest);
+            let artifacts;
+            for (let attempt = 0; attempt < 30; attempt++) {
+                artifacts = await readdir(incompletePath);
+                if (artifacts.length === 0) break;
+                await setTimeout(10);
+            }
+            assert.deepEqual(artifacts, []);
+            assert.deepEqual((await readdir(cachePath)).sort(), ["v0.1.12", "v0.1.13", "v0.1.14"]);
+        } finally {
+            await new Promise((resolve) => listener.close(resolve));
+        }
     });
 
     await t.test("runtime ports, stopped declarations, external stacks and dashboard links", async () => {
