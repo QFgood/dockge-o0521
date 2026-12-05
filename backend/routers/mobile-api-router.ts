@@ -5,6 +5,7 @@ import { R } from "redbean-node";
 import { AppUpdateError, AppUpdateService } from "../app-update";
 import { DashboardConfigStore } from "../dashboard/config";
 import type { DockgeServer } from "../dockge-server";
+import { acceptsLanLogin } from "../lan-login";
 import { consumeLoginTotp } from "../login-totp";
 import { log } from "../log";
 import { isLocalAddress, MobileStackReader } from "../mobile-stacks";
@@ -255,6 +256,22 @@ export class MobileApiRouter extends Router {
                 token: User.createJWT(user, server.jwtSecret),
                 tokenRequired: false,
                 user: publicUser(user),
+            });
+        }));
+
+        api.post("/auth/lan-login", asyncRoute(async (req, res) => {
+            if (!acceptsLanLogin(req)) {
+                return fail(res, 403, "authLanUnavailable");
+            }
+            const user = await R.findOne("user", "active = 1 ORDER BY id ASC") as User | null;
+            if (!user || !server.jwtSecret) {
+                return fail(res, 403, "authLanUnavailable");
+            }
+            res.json({
+                ok: true,
+                token: User.createJWT(user, server.jwtSecret),
+                authMode: "lan",
+                username: user.username,
             });
         }));
 

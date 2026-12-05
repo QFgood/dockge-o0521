@@ -303,6 +303,60 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
         assert.equal((await badJson.json()).ok, false);
     });
 
+    await t.test("LAN login issues the standard JWT and rejects public peers and forwarded clients", async (context) => {
+        const app = express();
+        const listener = createServer(app);
+        const previousSwitch = process.env.DOCKGE_LAN_AUTO_LOGIN;
+        let peer = "::ffff:192.168.9.4";
+        // Set the peer only in this fixture, at the same socket property used in production.
+        app.use((req, _res, next) => {
+            Object.defineProperty(req.socket, "remoteAddress", { configurable: true, value: peer });
+            next();
+        });
+        app.use(new MobileApiRouter().create(app, {
+            config: server.config, httpServer: listener, jwtSecret: server.jwtSecret,
+        }));
+        listener.listen(0, "127.0.0.1");
+        await once(listener, "listening");
+        context.after(async () => {
+            if (previousSwitch === undefined) delete process.env.DOCKGE_LAN_AUTO_LOGIN;
+            else process.env.DOCKGE_LAN_AUTO_LOGIN = previousSwitch;
+            await new Promise((resolve) => listener.close(resolve));
+        });
+        const lanUrl = `http://127.0.0.1:${listener.address().port}/api/auth/lan-login`;
+        const signIn = (headers) => fetch(lanUrl, { method: "POST", headers });
+        delete process.env.DOCKGE_LAN_AUTO_LOGIN;
+        for (const localPeer of ["::ffff:192.168.9.4", "::ffff:c0a8:904", "192.168.9.4", "fd00::4", "fe80::4", "::1"]) {
+            peer = localPeer;
+            const result = await signIn({ "X-Forwarded-For": "192.168.9.5, 10.0.0.2", "X-Real-IP": "192.168.9.5" });
+            assert.equal(result.status, 200);
+            const session = await result.json();
+            assert.equal(session.ok, true);
+            assert.equal(session.authMode, "lan");
+            assert.equal(session.username, login.username);
+            assert.equal(jwt.verify(session.token, server.jwtSecret).username, login.username);
+            assert.equal((await request("/auth/me", { token: session.token })).json.user.id, userId);
+            assert.equal((await request("/notifications/channel/register", { token: session.token, method: "POST" })).status, 200);
+        }
+        for (const publicPeer of ["8.8.8.8", "::ffff:8.8.8.8", "2001:4860::1", "100.64.0.1"]) {
+            peer = publicPeer;
+            assert.equal((await signIn({ "X-Forwarded-For": "192.168.9.5" })).status, 403);
+        }
+        peer = "::ffff:192.168.9.4";
+        for (const headers of [
+            { "X-Forwarded-For": "192.168.9.5, 8.8.8.8" },
+            { "X-Real-IP": "2001:4860::1" },
+            { "X-Forwarded-For": "unknown" },
+            { Forwarded: "for=8.8.8.8" },
+            { "X-Forwarded-Proto": "https", "X-Forwarded-Host": "remote.example" },
+            { Origin: "https://remote.example", "Sec-Fetch-Site": "cross-site" },
+        ]) {
+            assert.equal((await signIn(headers)).status, 403);
+        }
+        process.env.DOCKGE_LAN_AUTO_LOGIN = "false";
+        assert.equal((await signIn()).status, 403);
+    });
+
     await t.test("authenticated APK relay streams redirects and retains two completed releases", async () => {
         const app = express();
         const listener = createServer(app);

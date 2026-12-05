@@ -299,3 +299,10 @@ Dockge 在现有 Web 端口（默认 `5001`）提供通知历史和实时订阅�
 已登录的 DockDesk 优先使用 NAS 中转。版本检查、网页回退和 APK 下载均使用同一出站代理配置。
 APK 从 GitHub Releases 下载，完整文件保存在持久化数据目录的 `apk-cache/<tag>/`，保留最近两个已缓存版本。
 更新接口使用 Dockge JWT。
+
+
+### DockDesk 局域网免密登录
+
+`POST /api/auth/lan-login` 默认开启。Dockge 校验 TCP 对端与转发来源，然后为首个启用的账号签发标准 JWT。
+公网反向代理应保留真实客户端 IP。若代理会丢弃来源信息，或局域网内包含不受信任的设备，请在 Dockge 容器中设置
+`DOCKGE_LAN_AUTO_LOGIN=false`，继续使用账号密码登录。
