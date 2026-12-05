@@ -292,5 +292,10 @@ Dockge 在现有 Web 端口（默认 `5001`）提供通知历史和实时订阅�
 `socks5://` 和 `socks5h://` 都通过代理解析 GitHub 域名，代理地址可包含用户名和密码。
 `DOCKDESK_GITHUB_REPO` 默认为 `QFgood/dead`，可指定另一个公开的 GitHub Releases 仓库。
 
-已登录的 DockDesk 优先使用 NAS 中转。Dockge 缓存版本元数据 5 分钟，完整 APK 保存到持久化数据目录的
-`apk-cache/<tag>/`，保留最近两个已缓存版本。更新接口使用 Dockge JWT。
+可选设置 `DOCKDESK_GITHUB_TOKEN`（优先）或 `GITHUB_TOKEN`。配置后 Dockge 使用 GitHub API，并通过 ETag
+复用未变更的版本信息。未配置 Token，或 API 返回限流等错误时，Dockge 自动读取公开 Releases 页面。
+版本信息缓存 15 分钟，`?force=1` 可立即重新检查。
+
+已登录的 DockDesk 优先使用 NAS 中转。版本检查、网页回退和 APK 下载均使用同一出站代理配置。
+APK 从 GitHub Releases 下载，完整文件保存在持久化数据目录的 `apk-cache/<tag>/`，保留最近两个已缓存版本。
+更新接口使用 Dockge JWT。

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import type { Agent, IncomingMessage, ServerResponse } from "node:http";
+import type { Agent, IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
 import { get } from "node:https";
 import path from "node:path";
 import { Transform } from "node:stream";
@@ -14,10 +14,12 @@ const assetPattern = /^[\w.-]{1,180}\.apk$/i;
 const tagPattern = /^v?\d[\dA-Za-z.+-]{0,79}$/;
 const assetHosts = new Set([ "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "github-releases.githubusercontent.com" ]);
 const maxAPKSize = 512 * 1024 * 1024;
+const metadataTTL = 15 * 60 * 1000;
+const redirects = [ 301, 302, 303, 307, 308 ];
 
-type Asset = { name: string; size: number; url: string };
+type Asset = { name: string; size: number | null; url: string };
 type Release = { tag: string; version: string; notes: string; publishedAt: string; assets: Asset[] };
-type RequestUpstream = (url: URL, signal?: AbortSignal) => Promise<IncomingMessage>;
+type RequestUpstream = (url: URL, signal?: AbortSignal, headers?: IncomingHttpHeaders) => Promise<IncomingMessage>;
 
 export class AppUpdateError extends Error {
     constructor(readonly status: number, message: string) {
@@ -55,16 +57,60 @@ function object(value: unknown): Record<string, unknown> {
     return value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
 }
 
+async function readMetadata(upstream: IncomingMessage) {
+    if (upstream.statusCode !== 200) {
+        upstream.destroy();
+        throw new AppUpdateError(upstream.statusCode === 404 ? 404 : 502, `GitHub Releases returned HTTP ${upstream.statusCode}`);
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    try {
+        for await (const chunk of upstream) {
+            const buffer = Buffer.from(chunk);
+            size += buffer.length;
+            if (size > 4 * 1024 * 1024) {
+                throw new AppUpdateError(502, "GitHub release response too large");
+            }
+            chunks.push(buffer);
+        }
+    } catch (error) {
+        if (error instanceof AppUpdateError) {
+            throw error;
+        }
+        throw new AppUpdateError(502, "GitHub release connection interrupted");
+    }
+    return Buffer.concat(chunks).toString("utf8");
+}
+
+function decodeEntities(text: string) {
+    const named: Record<string, string> = { amp: "&",
+        apos: "'",
+        gt: ">",
+        lt: "<",
+        quot: "\"",
+        nbsp: " " };
+    return text.replace(/&(#x[\da-f]+|#\d+|amp|apos|gt|lt|quot|nbsp);/gi, (match, entity: string) => {
+        if (!entity.startsWith("#")) {
+            return named[entity.toLowerCase()] ?? match;
+        }
+        const hex = entity[1].toLowerCase() === "x";
+        const code = Number.parseInt(entity.slice(hex ? 2 : 1), hex ? 16 : 10);
+        return code <= 0x10ffff ? String.fromCodePoint(code) : match;
+    });
+}
+
 export class AppUpdateService {
     private readonly cacheDir: string;
     private latestCache?: { release: Release; expires: number };
     private latestRequest?: Promise<Release>;
+    private apiValidator?: { etag: string; release: Release };
     private readonly downloads = new Map<string, Promise<void>>();
     private request?: RequestUpstream;
     private proxyEnabled = false;
 
     constructor(dataDir: string, request?: RequestUpstream,
-        private readonly configuredRepo = process.env.DOCKDESK_GITHUB_REPO?.trim() || "QFgood/dead") {
+        private readonly configuredRepo = process.env.DOCKDESK_GITHUB_REPO?.trim() || "QFgood/dead",
+        private readonly githubToken = process.env.DOCKDESK_GITHUB_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim()) {
         this.cacheDir = path.join(dataDir, "apk-cache");
         this.request = request;
     }
@@ -76,7 +122,7 @@ export class AppUpdateService {
         return this.configuredRepo;
     }
 
-    private async openUpstream(url: URL, signal?: AbortSignal) {
+    private async openUpstream(url: URL, signal?: AbortSignal, headers?: IncomingHttpHeaders) {
         if (!this.request) {
             let agent: Agent | undefined;
             try {
@@ -86,13 +132,14 @@ export class AppUpdateService {
             } catch {
                 throw new AppUpdateError(503, "Invalid Dockge outbound proxy configuration");
             }
-            this.request = (target, abort) => new Promise((resolve, reject) => {
+            this.request = (target, abort, requestHeaders) => new Promise((resolve, reject) => {
                 const request = get(target, {
                     agent,
                     signal: abort,
                     headers: {
                         "User-Agent": "Dockge-DockDesk-Updates",
-                        "Accept": target.hostname === "api.github.com" ? "application/vnd.github+json" : "application/octet-stream",
+                        "Accept": "application/octet-stream",
+                        ...requestHeaders,
                     },
                 });
                 const timer = setTimeout(() => request.destroy(new Error("Upstream handshake timeout")), 15000);
@@ -108,7 +155,7 @@ export class AppUpdateService {
             });
         }
         try {
-            return await this.request(url, signal);
+            return await this.request(url, signal, headers);
         } catch (error) {
             const code = (error as NodeJS.ErrnoException).code;
             const reason = code && /^[A-Z0-9_]+$/.test(code) ? code
@@ -117,37 +164,27 @@ export class AppUpdateService {
         }
     }
 
-    private async release(endpoint: string, requestedTag?: string): Promise<Release> {
-        const upstream = await this.openUpstream(new URL(`https://api.github.com/repos/${this.repo}/releases/${endpoint}`), AbortSignal.timeout(25000));
-        if (upstream.statusCode !== 200) {
+    private async apiLatest(signal: AbortSignal): Promise<Release> {
+        const validator = this.apiValidator;
+        const upstream = await this.openUpstream(new URL(`https://api.github.com/repos/${this.repo}/releases/latest`), signal, {
+            "Accept": "application/vnd.github+json",
+            "Authorization": `Bearer ${this.githubToken}`,
+            ...(validator ? { "If-None-Match": validator.etag } : {}),
+        });
+        if (upstream.statusCode === 304 && validator) {
             upstream.destroy();
-            throw new AppUpdateError(upstream.statusCode === 404 ? 404 : 502, `GitHub Releases returned HTTP ${upstream.statusCode}`);
+            return validator.release;
         }
-        const chunks: Buffer[] = [];
-        let size = 0;
-        try {
-            for await (const chunk of upstream) {
-                size += chunk.length;
-                if (size > 4 * 1024 * 1024) {
-                    throw new AppUpdateError(502, "GitHub release response too large");
-                }
-                chunks.push(chunk);
-            }
-        } catch (error) {
-            if (error instanceof AppUpdateError) {
-                throw error;
-            }
-            throw new AppUpdateError(502, "GitHub release connection interrupted");
-        }
+        const response = await readMetadata(upstream);
         let data;
         try {
-            data = object(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            data = object(JSON.parse(response));
         } catch {
             throw new AppUpdateError(502, "Invalid GitHub release response");
         }
         const tag = typeof data.tag_name === "string" ? data.tag_name : "";
         const version = versionOf(tag);
-        if (!version || (requestedTag && requestedTag !== tag)) {
+        if (!version) {
             throw new AppUpdateError(502, "Unexpected GitHub release tag");
         }
 
@@ -158,34 +195,139 @@ export class AppUpdateService {
                 !Number.isSafeInteger(size) || size <= 0 || size > maxAPKSize || typeof download !== "string") {
                 continue;
             }
-            const url = URL.canParse(download) ? new URL(download) : null;
-            if (url && isHTTPS(url) && url.hostname === "github.com" && !url.search && !url.hash &&
-                url.pathname === `/${this.repo}/releases/download/${encodeURIComponent(tag)}/${name}`) {
+            const pathname = `/releases/download/${tag}/${name}`;
+            if (this.releasePath(download) === pathname) {
                 assets.push({ name,
                     size,
-                    url: url.href });
+                    url: `https://github.com/${this.repo}/releases/download/${encodeURIComponent(tag)}/${name}` });
             }
         }
         if (!assets.length) {
             throw new AppUpdateError(404, "No APK assets on this GitHub release");
         }
         assets.sort((a, b) => assetOrder(a) - assetOrder(b));
-        return {
+        const release = {
             tag,
             version,
             notes: typeof data.body === "string" ? data.body : "",
             publishedAt: typeof data.published_at === "string" ? data.published_at : "",
             assets,
         };
+        const etag = upstream.headers.etag;
+        this.apiValidator = etag ? { etag,
+            release } : undefined;
+        return release;
+    }
+
+    private releasePath(href: string) {
+        const origin = "https://github.com";
+        const url = URL.canParse(href, origin) ? new URL(href, origin) : null;
+        if (!url || !isHTTPS(url) || url.hostname !== "github.com" || url.search || url.hash) {
+            return;
+        }
+        const prefix = `/${this.repo}`;
+        if (url.pathname.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase()) {
+            try {
+                return decodeURIComponent(url.pathname.slice(prefix.length));
+            } catch {
+                return;
+            }
+        }
+    }
+
+    private async webAssets(tag: string, signal: AbortSignal): Promise<Asset[]> {
+        const encodedTag = encodeURIComponent(tag);
+        const page = await readMetadata(await this.openUpstream(
+            new URL(`https://github.com/${this.repo}/releases/expanded_assets/${encodedTag}`), signal, { "Accept": "text/html" }));
+        const assets = new Map<string, Asset>();
+        const prefix = `/releases/download/${tag}/`;
+        for (const [ , , href ] of page.matchAll(/<a\b[^>]*?\s+href\s*=\s*(["'])([^"']+)\1/gi)) {
+            const target = this.releasePath(decodeEntities(href));
+            const name = target?.startsWith(prefix) ? target.slice(prefix.length) : "";
+            if (assetPattern.test(name)) {
+                assets.set(name, { name,
+                    size: null,
+                    url: `https://github.com/${this.repo}/releases/download/${encodedTag}/${name}` });
+            }
+        }
+        if (!assets.size) {
+            throw new AppUpdateError(404, "No APK assets on this GitHub release");
+        }
+        return [ ...assets.values() ].sort((a, b) => assetOrder(a) - assetOrder(b));
+    }
+
+    private async webNotes(tag: string, signal: AbortSignal) {
+        const feed = await readMetadata(await this.openUpstream(
+            new URL(`https://github.com/${this.repo}/releases.atom`), signal, { "Accept": "application/atom+xml" }));
+        for (const [ , entry ] of feed.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)) {
+            const id = entry.match(/<id>([^<]+)<\/id>/i)?.[1];
+            if (!id?.endsWith(`/${tag}`)) {
+                continue;
+            }
+            const content = entry.match(/<content\b[^>]*>([\s\S]*?)<\/content>/i)?.[1] ?? "";
+            const notes = decodeEntities(decodeEntities(content)
+                .replace(/<li\b[^>]*>/gi, "- ")
+                .replace(/<\/(p|li|h[1-6])>|<br\s*\/?>/gi, "\n")
+                .replace(/<[^>]*>/g, "")).trim();
+            const timestamp = entry.match(/<published>([^<]+)<\/published>/i)?.[1]
+                ?? entry.match(/<updated>([^<]+)<\/updated>/i)?.[1] ?? "";
+            return { notes,
+                publishedAt: Number.isFinite(Date.parse(timestamp)) ? timestamp : "" };
+        }
+        return { notes: "",
+            publishedAt: "" };
+    }
+
+    private async fetchLatest(): Promise<Release> {
+        // Validate configuration before trying either upstream, and leave time for
+        // the public web fallback within the mobile client's request deadline.
+        const repo = this.repo;
+        const deadline = Date.now() + 13000;
+        const remaining = (limit: number) => AbortSignal.timeout(Math.min(limit, Math.max(0, deadline - Date.now())));
+        if (this.githubToken) {
+            try {
+                return await this.apiLatest(remaining(5000));
+            } catch (error) {
+                if (error instanceof AppUpdateError && error.status === 503) {
+                    throw error;
+                }
+            }
+        }
+
+        const signal = remaining(13000);
+        const upstream = await this.openUpstream(new URL(`https://github.com/${repo}/releases/latest`), signal, { "Accept": "text/html" });
+        const location = upstream.headers.location;
+        upstream.destroy();
+        const prefix = "/releases/tag/";
+        const target = location && this.releasePath(location);
+        const tag = target?.startsWith(prefix) ? target.slice(prefix.length) : "";
+        const version = versionOf(tag);
+        if (!redirects.includes(upstream.statusCode ?? 0) || !version) {
+            throw new AppUpdateError(upstream.statusCode === 404 ? 404 : 502,
+                `GitHub latest release returned an invalid redirect (HTTP ${upstream.statusCode})`);
+        }
+        const [ assets, details ] = await Promise.all([
+            this.webAssets(tag, signal),
+            this.webNotes(tag, remaining(2000))
+                .catch(() => ({ notes: "",
+                    publishedAt: "" })),
+        ]);
+        if (this.apiValidator?.release.tag !== tag) {
+            this.apiValidator = undefined;
+        }
+        return { tag,
+            version,
+            assets,
+            ...details };
     }
 
     private async getLatest(force: boolean) {
         if (!force && this.latestCache && this.latestCache.expires > Date.now()) {
             return this.latestCache.release;
         }
-        this.latestRequest ??= this.release("latest").then((release) => {
+        this.latestRequest ??= this.fetchLatest().then((release) => {
             this.latestCache = { release,
-                expires: Date.now() + 300000 };
+                expires: Date.now() + metadataTTL };
             return release;
         }).finally(() => {
             this.latestRequest = undefined;
@@ -198,12 +340,13 @@ export class AppUpdateService {
         if (!primary) {
             query.set("asset", asset.name);
         }
+        const cached = await this.cachedAsset(tag, asset.name, asset.size ?? undefined);
         return {
             assetName: asset.name,
-            assetSize: asset.size,
+            assetSize: asset.size ?? cached?.size ?? 0,
             downloadPath: `/api/app-update/download?${query}`,
             directDownloadUrl: asset.url,
-            cached: Boolean(await this.cachedAsset(tag, asset.name, asset.size)),
+            cached: Boolean(cached),
         };
     }
 
@@ -246,7 +389,7 @@ export class AppUpdateService {
                 return upstream;
             }
             upstream.destroy();
-            if (![ 301, 302, 303, 307, 308 ].includes(upstream.statusCode ?? 0) || !upstream.headers.location) {
+            if (!redirects.includes(upstream.statusCode ?? 0) || !upstream.headers.location) {
                 throw new AppUpdateError(502, `GitHub APK returned HTTP ${upstream.statusCode}`);
             }
             url = new URL(upstream.headers.location, url);
@@ -254,9 +397,11 @@ export class AppUpdateService {
         throw new AppUpdateError(502, "Too many GitHub APK redirects");
     }
 
-    private headers(res: ServerResponse, asset: string, size: number, cached: boolean) {
+    private headers(res: ServerResponse, asset: string, size: number | null, cached: boolean) {
         res.setHeader("Content-Type", apkType);
-        res.setHeader("Content-Length", size);
+        if (size !== null) {
+            res.setHeader("Content-Length", size);
+        }
         res.setHeader("Content-Disposition", `attachment; filename="${asset}"`);
         res.setHeader("X-DockDesk-APK-Cache", cached ? "HIT" : "MISS");
     }
@@ -273,6 +418,7 @@ export class AppUpdateService {
             }
         };
         res.once("close", onClose);
+        let received = 0;
         try {
             await mkdir(directory, { recursive: true });
             const file = await open(temporary, "wx", 0o600);
@@ -282,22 +428,25 @@ export class AppUpdateService {
                 }
                 const upstream = await this.archive(new URL(asset.url), abort.signal);
                 const length = upstream.headers["content-length"];
-                if (length !== undefined && Number(length) !== asset.size) {
+                const upstreamSize = length === undefined ? null : Number(length);
+                if (upstreamSize !== null && (!Number.isSafeInteger(upstreamSize) ||
+                    upstreamSize <= 0 || upstreamSize > maxAPKSize ||
+                    (asset.size !== null && upstreamSize !== asset.size))) {
                     upstream.destroy();
-                    throw new AppUpdateError(502, "GitHub APK length differs from release metadata");
+                    throw new AppUpdateError(502, "Invalid GitHub APK length");
                 }
-                this.headers(res, asset.name, asset.size, false);
-                let received = 0;
+                const expectedSize = asset.size ?? upstreamSize;
+                this.headers(res, asset.name, expectedSize, false);
                 const cache = new Transform({
                     transform(chunk: Buffer, _encoding, done) {
                         received += chunk.length;
-                        if (received > asset.size) {
+                        if (received > (expectedSize ?? maxAPKSize)) {
                             return done(new Error("GitHub APK exceeds expected length"));
                         }
                         void file.writeFile(chunk).then(() => done(null, chunk), done);
                     },
                     flush(done) {
-                        done(received === asset.size ? null : new Error("Incomplete GitHub APK"));
+                        done(received > 0 && (expectedSize === null || received === expectedSize) ? null : new Error("Incomplete GitHub APK"));
                     },
                 });
                 await pipeline(upstream, cache, res, { signal: abort.signal });
@@ -307,7 +456,7 @@ export class AppUpdateService {
             await rm(receipt, { force: true });
             await rename(temporary, filename);
             // A missing receipt after an interrupted write causes a safe cache miss.
-            await writeFile(receipt, `${this.repo}\n${asset.size}`, { mode: 0o600 });
+            await writeFile(receipt, `${this.repo}\n${received}`, { mode: 0o600 });
         } finally {
             res.removeListener("close", onClose);
             await rm(temporary, { force: true });
@@ -350,8 +499,8 @@ export class AppUpdateService {
                 return;
             }
         }
-        const release = known ?? await this.release(`tags/${encodeURIComponent(tag)}`, tag);
-        const asset = rawAsset ? release.assets.find((item) => item.name === rawAsset) : release.assets[0];
+        const assets = known?.assets ?? await this.webAssets(tag, AbortSignal.timeout(13000));
+        const asset = rawAsset ? assets.find((item) => item.name === rawAsset) : assets[0];
         if (!asset) {
             throw new AppUpdateError(404, "APK asset not found");
         }
@@ -359,7 +508,7 @@ export class AppUpdateService {
         const previous = this.downloads.get(key);
         if (previous) {
             await previous;
-            const cached = await this.cachedAsset(tag, asset.name, asset.size);
+            const cached = await this.cachedAsset(tag, asset.name, asset.size ?? undefined);
             if (!cached) {
                 throw new AppUpdateError(502, "APK cache was not completed");
             }
