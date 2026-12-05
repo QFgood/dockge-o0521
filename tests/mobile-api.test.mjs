@@ -344,7 +344,7 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
             }
             return response(200, { "content-length": String(apk.length) }, body());
         };
-        app.use(new MobileApiRouter((dir) => new AppUpdateService(dir, upstream, "QFgood/dead")).create(app, fixture));
+        app.use(new MobileApiRouter((dir) => new AppUpdateService(dir, upstream, "QFgood/dead", "fixture-github-token")).create(app, fixture));
         listener.listen(0, "127.0.0.1");
         await once(listener, "listening");
         const origin = "http://127.0.0.1:" + listener.address().port;
@@ -421,6 +421,113 @@ test("Mobile API over HTTP with the original Web and Socket.IO routes", { timeou
         } finally {
             await new Promise((resolve) => listener.close(resolve));
         }
+    });
+
+    await t.test("APK metadata falls back to GitHub web on rate limits and downloads without API quota", async (context) => {
+        const repo = "QFgood/dead";
+        const tag = "v0.1.16";
+        const name = `DockDesk-${tag}-universal.apk`;
+        const downloadPath = `/${repo}/releases/download/${tag}/${name}`;
+        const apk = Buffer.from("PK web fixture APK");
+        const requests = [];
+        let apiStatus = 403;
+        const upstream = async (url, _signal, headers) => {
+            requests.push({ host: url.hostname, path: url.pathname, headers });
+            const response = (statusCode, responseHeaders = {}, body = "") =>
+                Object.assign(Readable.from([Buffer.from(body)]), { statusCode, headers: responseHeaders });
+            if (url.hostname === "api.github.com") {
+                if (apiStatus !== 200) {
+                    return response(apiStatus, {}, '{"message":"API rate limit exceeded"}');
+                }
+                return response(200, { etag: 'W/"release"' }, JSON.stringify({
+                    tag_name: tag, body: "API notes", assets: [{
+                        name, size: apk.length, browser_download_url: `https://github.com${downloadPath}`,
+                    }],
+                }));
+            }
+            switch (url.pathname) {
+                case `/${repo}/releases/latest`:
+                    return response(302, { location: `https://github.com/${repo}/releases/tag/${tag}` });
+                case `/${repo}/releases/expanded_assets/${tag}`:
+                    return response(200, {}, [
+                        `<a href="${downloadPath}">${name}</a>`,
+                        `<a href="https://example.test${downloadPath.replace("universal", "outside")}">Outside</a>`,
+                        `<a href="${downloadPath.replace(tag + "/", "v0.0.1/")}">Old</a>`,
+                        `<a href="${downloadPath.replace(name, "SHA256SUMS.txt")}">SHA</a>`,
+                    ].join(""));
+                case `/${repo}/releases.atom`:
+                    return apiStatus === 429 ? response(502) : response(200, {}, `<feed><entry>
+                        <id>tag:github.com,2008:Repository/42/${tag}</id>
+                        <updated>2026-12-05T00:00:00Z</updated>
+                        <content type="html">&lt;p&gt;Web notes&lt;/p&gt;</content>
+                    </entry></feed>`);
+                case downloadPath:
+                    return response(302, { location: "https://release-assets.githubusercontent.com/fixture.apk" });
+                case "/fixture.apk":
+                    return response(200, {}, apk);
+                default:
+                    assert.fail("Unexpected GitHub URL " + url.href);
+            }
+        };
+        const app = express();
+        const listener = createServer(app);
+        const data = await mkdtemp(path.join(tmpdir(), "dockge-web-release-"));
+        context.after(async () => {
+            await new Promise((resolve) => listener.close(resolve));
+            await rm(data, { recursive: true, force: true });
+        });
+        const fixture = { config: server.config, httpServer: listener, jwtSecret: server.jwtSecret };
+        app.use(new MobileApiRouter(() => new AppUpdateService(data, upstream, repo, "fixture-token")).create(app, fixture));
+        listener.listen(0, "127.0.0.1");
+        await once(listener, "listening");
+        const origin = `http://127.0.0.1:${listener.address().port}`;
+        const headers = { Authorization: "Bearer " + token };
+        const latest = (force = false) => fetch(origin + "/api/app-update/latest" + (force ? "?force=1" : ""), { headers });
+        const result = await latest();
+        assert.equal(result.status, 200);
+        const metadata = await result.json();
+        assert.equal(metadata.tagName, tag);
+        assert.equal(metadata.assetName, name);
+        assert.equal(metadata.downloadPath, `/api/app-update/download?tag=${tag}`);
+        assert.equal(metadata.directDownloadUrl, `https://github.com${downloadPath}`);
+        assert.equal(metadata.releaseNotes, "Web notes");
+        assert.equal(metadata.publishedAt, "2026-12-05T00:00:00Z");
+        assert.equal(metadata.assetSize, 0);
+        assert.equal(metadata.assets.length, 1);
+        assert.equal(requests[0].headers.Authorization, "Bearer fixture-token");
+        assert.deepEqual(requests.slice(1).map((request) => request.path), [
+            `/${repo}/releases/latest`, `/${repo}/releases/expanded_assets/${tag}`, `/${repo}/releases.atom`,
+        ]);
+        assert.equal(requests.slice(1).some((request) => request.headers?.Authorization), false);
+        await (await latest()).json();
+        assert.equal(requests.length, 4);
+
+        const fresh = await fetch(origin + metadata.downloadPath, { headers });
+        assert.equal(fresh.headers.get("content-length"), null);
+        assert.deepEqual(Buffer.from(await fresh.arrayBuffer()), apk);
+        const hit = await fetch(origin + metadata.downloadPath, { headers });
+        assert.equal(hit.headers.get("x-dockdesk-apk-cache"), "HIT");
+        assert.equal(hit.headers.get("content-length"), String(apk.length));
+        assert.deepEqual(Buffer.from(await hit.arrayBuffer()), apk);
+        assert.equal(requests.slice(4).some((request) => request.host === "api.github.com" || request.headers?.Authorization), false);
+
+        apiStatus = 429;
+        const throttled = await (await latest(true)).json();
+        assert.equal(throttled.tagName, tag);
+        assert.equal(throttled.releaseNotes, "");
+        assert.equal(throttled.assetSize, apk.length);
+        assert.equal(throttled.cached, true);
+
+        apiStatus = 200;
+        assert.equal((await (await latest(true)).json()).releaseNotes, "API notes");
+        apiStatus = 304;
+        assert.equal((await (await latest(true)).json()).releaseNotes, "API notes");
+        assert.equal(requests.at(-1).headers["If-None-Match"], 'W/"release"');
+
+        const count = requests.length;
+        const anonymous = new AppUpdateService(data, upstream, repo, "");
+        assert.equal((await anonymous.latest()).assetName, name);
+        assert.equal(requests.slice(count).some((request) => request.host === "api.github.com"), false);
     });
 
     await t.test("runtime ports, stopped declarations, external stacks and dashboard links", async () => {
